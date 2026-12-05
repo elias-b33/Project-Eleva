@@ -1138,16 +1138,8 @@ impl RpcService {
     }
 
     fn parse_network_address(&self, input: &str) -> Result<Address, RpcError> {
-        let trimmed = input.trim();
-        let (addr_net, addr) = Address::from_bech32m(trimmed)
-            .map_err(|e| RpcError::BadRequest(format!("invalid Bech32m address: {e}")))?;
-        if addr_net != self.inner.config.network {
-            return Err(RpcError::BadRequest(format!(
-                "address network {:?} does not match node network {:?}",
-                addr_net, self.inner.config.network
-            )));
-        }
-        Ok(addr)
+        Address::from_bech32m_for(input, self.inner.config.network)
+            .map_err(|e| RpcError::BadRequest(format!("invalid Bech32m address: {e}")))
     }
 
     fn with_store<R>(

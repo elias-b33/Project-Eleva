@@ -160,6 +160,23 @@ impl Address {
         let addr = Self::try_from_slice(&raw, false)?;
         Ok((network, addr))
     }
+
+    /// Decodes a Bech32m address and requires it to belong to `expected` network.
+    ///
+    /// Prefer this over [`Self::from_bech32m`] whenever the caller knows which network it serves:
+    /// it rejects addresses for other networks (wrong HRP) and, like `from_bech32m`, the zero
+    /// address. Surrounding whitespace is ignored.
+    pub fn from_bech32m_for(encoded: &str, expected: Network) -> Result<Self, CryptoError> {
+        let (network, addr) = Self::from_bech32m(encoded.trim())?;
+        if network != expected {
+            return Err(CryptoError::InvalidAddress(format!(
+                "address is for network {network:?} (HRP '{}'), expected {expected:?} (HRP '{}')",
+                network.hrp_str(),
+                expected.hrp_str()
+            )));
+        }
+        Ok(addr)
+    }
 }
 
 impl fmt::Debug for Address {
@@ -188,6 +205,9 @@ impl Serialize for Address {
     }
 }
 
+/// Network-agnostic deserialization: accepts Bech32m for *any* network as well as raw hex
+/// (including the zero sentinel, which genesis and block headers need). Code that handles
+/// user-supplied addresses must re-check the network, e.g. via [`Address::from_bech32m_for`].
 impl<'de> Deserialize<'de> for Address {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;

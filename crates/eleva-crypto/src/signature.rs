@@ -445,10 +445,14 @@ enum SlhDsaPrivateKey {
 }
 
 /// Post-quantum secret signing key wrapper with automatic zeroization on drop and redacted `Debug`.
+///
+/// For ML-DSA-87 the parsed FIPS 204 private key is cached on the heap (`ml_key`,
+/// `ZeroizeOnDrop`), so signing never copies the secret key into by-value stack temporaries.
 #[derive(Clone)]
 pub struct SecretKey {
     alg: SignatureAlgorithm,
     bytes: Zeroizing<Vec<u8>>,
+    ml_key: Option<Box<ml_dsa_87::PrivateKey>>,
     #[cfg(feature = "slh-dsa")]
     slh_key: Option<Box<SlhDsaPrivateKey>>,
 }
@@ -465,13 +469,11 @@ impl SecretKey {
         let zbytes = Zeroizing::new(bytes);
         match alg {
             SignatureAlgorithm::MlDsa87 => {
-                let mut arr = Zeroizing::new([0u8; ML_DSA_87_SK_LEN]);
-                arr.copy_from_slice(&zbytes);
-                let _sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
-                    .map_err(|_| CryptoError::InvalidSecretKeyEncoding)?;
+                let sk = parse_ml_dsa_secret(&zbytes)?;
                 Ok(Self {
                     alg,
                     bytes: zbytes,
+                    ml_key: Some(sk),
                     #[cfg(feature = "slh-dsa")]
                     slh_key: None,
                 })
@@ -485,6 +487,7 @@ impl SecretKey {
                 Ok(Self {
                     alg,
                     bytes: zbytes,
+                    ml_key: None,
                     slh_key: Some(Box::new(SlhDsaPrivateKey::Sha2_256s(sk))),
                 })
             }
@@ -497,6 +500,7 @@ impl SecretKey {
                 Ok(Self {
                     alg,
                     bytes: zbytes,
+                    ml_key: None,
                     slh_key: Some(Box::new(SlhDsaPrivateKey::Shake256s(sk))),
                 })
             }
@@ -513,6 +517,22 @@ impl SecretKey {
     pub(crate) fn expose_secret_bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+/// Parses ML-DSA-87 secret key bytes into a heap-allocated FIPS 204 private key.
+///
+/// `try_from_bytes` takes the array by value, so one stack copy is unavoidable here; it is
+/// built inside a `Box` so the long-lived parsed key never sits on the stack, and this runs once
+/// per key load instead of once per signature.
+fn parse_ml_dsa_secret(bytes: &[u8]) -> Result<Box<ml_dsa_87::PrivateKey>, CryptoError> {
+    let mut arr = Zeroizing::new([0u8; ML_DSA_87_SK_LEN]);
+    arr.copy_from_slice(bytes);
+    let sk = ml_dsa_87::PrivateKey::try_from_bytes(core::mem::replace(
+        &mut *arr,
+        [0u8; ML_DSA_87_SK_LEN],
+    ))
+    .map_err(|_| CryptoError::InvalidSecretKeyEncoding)?;
+    Ok(Box::new(sk))
 }
 
 impl fmt::Debug for SecretKey {
@@ -549,8 +569,9 @@ impl KeyPair {
         match alg {
             SignatureAlgorithm::MlDsa87 => {
                 let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(xi);
+                let sk = Box::new(sk);
                 let pk_bytes = pk.into_bytes().to_vec();
-                let sk_arr = Zeroizing::new(sk.into_bytes());
+                let sk_arr = Zeroizing::new(sk.clone().into_bytes());
                 let sk_bytes = Zeroizing::new(sk_arr.to_vec());
                 Ok(Self {
                     public: PublicKey {
@@ -560,6 +581,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: sk_bytes,
+                        ml_key: Some(sk),
                         #[cfg(feature = "slh-dsa")]
                         slh_key: None,
                     },
@@ -581,6 +603,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: sk_bytes,
+                        ml_key: None,
                         slh_key: Some(Box::new(SlhDsaPrivateKey::Sha2_256s(sk))),
                     },
                 })
@@ -601,6 +624,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: sk_bytes,
+                        ml_key: None,
                         slh_key: Some(Box::new(SlhDsaPrivateKey::Shake256s(sk))),
                     },
                 })
@@ -624,10 +648,7 @@ impl KeyPair {
         let zbytes = Zeroizing::new(sk_bytes);
         match alg {
             SignatureAlgorithm::MlDsa87 => {
-                let mut arr = Zeroizing::new([0u8; ML_DSA_87_SK_LEN]);
-                arr.copy_from_slice(&zbytes);
-                let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
-                    .map_err(|_| CryptoError::InvalidSecretKeyEncoding)?;
+                let sk = parse_ml_dsa_secret(&zbytes)?;
                 let pk = sk.get_public_key();
                 Ok(Self {
                     public: PublicKey {
@@ -637,6 +658,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: zbytes,
+                        ml_key: Some(sk),
                         #[cfg(feature = "slh-dsa")]
                         slh_key: None,
                     },
@@ -657,6 +679,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: zbytes,
+                        ml_key: None,
                         slh_key: Some(Box::new(SlhDsaPrivateKey::Sha2_256s(sk))),
                     },
                 })
@@ -676,6 +699,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: zbytes,
+                        ml_key: None,
                         slh_key: Some(Box::new(SlhDsaPrivateKey::Shake256s(sk))),
                     },
                 })
@@ -741,10 +765,11 @@ impl KeyPair {
         }
         match self.public.alg {
             SignatureAlgorithm::MlDsa87 => {
-                let mut arr = Zeroizing::new([0u8; ML_DSA_87_SK_LEN]);
-                arr.copy_from_slice(self.secret.expose_secret_bytes());
-                let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
-                    .map_err(|_| CryptoError::InvalidSecretKeyEncoding)?;
+                let sk = self
+                    .secret
+                    .ml_key
+                    .as_deref()
+                    .ok_or(CryptoError::InvalidSecretKeyEncoding)?;
                 let sig = sk
                     .try_sign_with_seed(rnd, message, context)
                     .map_err(|_| CryptoError::SigningFailed)?;

@@ -34,5 +34,7 @@ pub use signature::{
 };
 pub use wallet::{
     DEFAULT_ARGON2_M_COST_KIB, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, EncryptedKeystore,
-    HdWallet, KdfParams, MIN_ARGON2_M_COST_KIB, MnemonicPhrase,
+    HdWallet, KdfParams, MAX_ARGON2_M_COST_KIB, MAX_ARGON2_P_COST, MAX_ARGON2_T_COST,
+    MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST, MnemonicPhrase,
+    write_private_file_atomic,
 };
