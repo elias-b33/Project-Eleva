@@ -3,32 +3,47 @@ use crate::dto::{
     NetworkStatusDto, SubmitTxResponse, TransactionDto,
 };
 use crate::error::RpcError;
+use crate::limits::{ClientKey, CooldownMap, DEFAULT_MAX_TRACKED_CLIENTS, KeyedRateLimiter};
 use eleva_consensus::{ConsensusMode, SingleNodeEngine};
 use eleva_core::{
     Block, CanonicalCodec, CoreError, MAX_BLOCK_BYTES, MAX_BLOCK_TXS, MAX_SUPPLY_ATOMIC,
     Transaction, UnsignedTransaction, format_elv,
 };
 use eleva_crypto::{Address, Hash384, KeyPair, Network, SignatureAlgorithm};
-use eleva_mempool::{Mempool, MempoolConfig};
+use eleva_mempool::{Mempool, MempoolConfig, MempoolEntry};
 use eleva_storage::{LedgerStore, RedbLedgerStore};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 
-/// Default maximum write RPC requests permitted per 60-second sliding window.
+/// Default per-client budget for transaction submissions per minute.
 pub const DEFAULT_MAX_WRITE_REQUESTS_PER_MIN: u32 = 120;
+
+/// Default per-client budget for faucet requests per minute (successful drips are further
+/// limited by the per-client and per-address cooldowns).
+pub const DEFAULT_MAX_FAUCET_REQUESTS_PER_MIN: u32 = 10;
+
+/// Default global cap on faucet drips per rolling 24-hour window.
+pub const DEFAULT_MAX_FAUCET_DRIPS_PER_DAY: u32 = 1_000;
 
 /// Maximum items returned by paginated block/transaction queries.
 pub const MAX_PAGE_LIMIT: usize = 100;
 
+/// Default number of confirmed transactions returned by an account query.
+pub const DEFAULT_ACCOUNT_TX_LIMIT: usize = 50;
+
 /// Maximum pending transactions returned by a single mempool query.
 pub const MAX_MEMPOOL_VIEW_LIMIT: usize = 200;
 
+/// Maximum pending transactions listed for a single account.
+pub const MAX_ACCOUNT_PENDING_TXS: usize = 64;
+
 /// Maximum recent blocks scanned when collecting recent transactions.
-const MAX_RECENT_TX_BLOCK_SCAN: u64 = 2_000;
+pub const MAX_RECENT_TX_BLOCK_SCAN: u64 = 256;
 
 /// Number of recent committed blocks used to compute real block-time and TPS metrics.
 const THROUGHPUT_WINDOW_BLOCKS: u64 = 20;
@@ -36,10 +51,21 @@ const THROUGHPUT_WINDOW_BLOCKS: u64 = 20;
 /// Broadcast channel capacity for live WebSocket chain events.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
+/// Committed block summaries kept in memory (blocks are immutable once committed).
+const BLOCK_SUMMARY_CACHE_CAP: usize = 4_096;
+
+/// Maximum age of the shared mempool snapshot used by read queries.
+const MEMPOOL_SNAPSHOT_TTL: Duration = Duration::from_secs(1);
+
+/// Length of the faucet's global drip-cap window.
+const FAUCET_DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Testnet/devnet faucet configuration.
 ///
 /// The faucet signs genuine ML-DSA-87 transactions from a funded treasury keypair and is
-/// strictly forbidden on [`Network::MainnetReserved`].
+/// strictly forbidden on [`Network::MainnetReserved`]. `cooldown_secs` applies both per
+/// recipient address and per client IP; the global daily cap is set in
+/// [`RpcConfig::max_faucet_drips_per_day`].
 #[derive(Debug, Clone)]
 pub struct FaucetConfig {
     pub keypair: KeyPair,
@@ -52,7 +78,15 @@ pub struct FaucetConfig {
 pub struct RpcConfig {
     pub network: Network,
     pub auto_seal_on_submit: bool,
+    /// Per-client budget for transaction submissions per minute. Charged only after the raw
+    /// transaction decodes, so malformed junk cannot burn anyone else's budget.
     pub max_write_requests_per_min: u32,
+    /// Per-client budget for faucet requests per minute.
+    pub max_faucet_requests_per_min: u32,
+    /// Global cap on faucet drips per rolling 24 hours (all clients combined).
+    pub max_faucet_drips_per_day: u32,
+    /// Bound on distinct clients tracked by each per-client limiter / cooldown map.
+    pub max_tracked_clients: usize,
 }
 
 impl RpcConfig {
@@ -61,6 +95,9 @@ impl RpcConfig {
             network,
             auto_seal_on_submit: false,
             max_write_requests_per_min: DEFAULT_MAX_WRITE_REQUESTS_PER_MIN,
+            max_faucet_requests_per_min: DEFAULT_MAX_FAUCET_REQUESTS_PER_MIN,
+            max_faucet_drips_per_day: DEFAULT_MAX_FAUCET_DRIPS_PER_DAY,
+            max_tracked_clients: DEFAULT_MAX_TRACKED_CLIENTS,
         }
     }
 }
@@ -74,12 +111,46 @@ impl Default for RpcConfig {
 struct FaucetRuntime {
     config: FaucetConfig,
     address: Address,
-    last_drip_by_addr: HashMap<Address, Instant>,
+    last_drip_by_addr: CooldownMap<Address>,
+    last_drip_by_client: CooldownMap<ClientKey>,
+    day_started: Instant,
+    drips_today: u32,
+}
+
+impl FaucetRuntime {
+    fn new(config: FaucetConfig, address: Address, max_tracked: usize) -> Self {
+        Self {
+            config,
+            address,
+            last_drip_by_addr: CooldownMap::new(max_tracked),
+            last_drip_by_client: CooldownMap::new(max_tracked),
+            day_started: Instant::now(),
+            drips_today: 0,
+        }
+    }
 }
 
 enum RpcBackend {
     SingleNode(Mutex<SingleNodeEngine<RedbLedgerStore>>),
     BftShared { store: Arc<RedbLedgerStore> },
+}
+
+/// Status fields that only change when the chain tip changes (cached per tip hash).
+#[derive(Clone)]
+struct TipDerivedStatus {
+    tip_hash: Hash384,
+    state_root: String,
+    circulating_supply_atomic: u64,
+    avg_block_time_ms: Option<f64>,
+    recent_tps: f64,
+}
+
+struct MempoolSnapshot {
+    taken_at: Instant,
+    generation: u64,
+    len: usize,
+    total_bytes: usize,
+    entries: Arc<Vec<MempoolEntry>>,
 }
 
 struct RpcServiceInner {
@@ -92,18 +163,88 @@ struct RpcServiceInner {
     tx_broadcast: Option<mpsc::UnboundedSender<Transaction>>,
     active_peers: Arc<AtomicUsize>,
     started_at: Instant,
-    rate_limiter: Mutex<VecDeque<Instant>>,
+    tx_limiter: KeyedRateLimiter,
+    faucet_limiter: KeyedRateLimiter,
+    status_cache: Mutex<Option<TipDerivedStatus>>,
+    summary_cache: Mutex<BTreeMap<u64, BlockSummaryDto>>,
+    mempool_snapshot: Mutex<Option<MempoolSnapshot>>,
+    mempool_generation: AtomicU64,
 }
 
 /// Thread-safe Project Eleva RPC service bridging persistent `redb` consensus storage,
 /// signature-verified [`Mempool`], live WebSocket event broadcasting, and optional devnet/testnet faucet.
 ///
 /// Lock hierarchy (strictly enforced to prevent deadlocks):
-/// 1. `rate_limiter` is always locked alone and immediately released.
-/// 2. `faucet` -> `engine` -> `mempool`.
+/// 1. Rate limiters and `summary_cache` are always locked alone and immediately released.
+/// 2. `faucet` -> `engine` -> `status_cache` -> `mempool`.
+/// 3. `mempool_snapshot` -> `mempool` (never taken while holding `engine`).
 #[derive(Clone)]
 pub struct RpcService {
     inner: Arc<RpcServiceInner>,
+}
+
+fn build_faucet(
+    config: &RpcConfig,
+    faucet: Option<FaucetConfig>,
+) -> Result<(Option<Mutex<FaucetRuntime>>, Option<Address>), RpcError> {
+    let Some(faucet_cfg) = faucet else {
+        return Ok((None, None));
+    };
+    if config.network == Network::MainnetReserved {
+        return Err(RpcError::FaucetDisabled(
+            "faucet cannot be enabled on MainnetReserved".into(),
+        ));
+    }
+    if faucet_cfg.drip_amount == 0 {
+        return Err(RpcError::BadRequest(
+            "faucet drip_amount must be greater than zero".into(),
+        ));
+    }
+    let addr = Address::from_public_key(faucet_cfg.keypair.public_key());
+    Ok((
+        Some(Mutex::new(FaucetRuntime::new(
+            faucet_cfg,
+            addr,
+            config.max_tracked_clients,
+        ))),
+        Some(addr),
+    ))
+}
+
+impl RpcServiceInner {
+    fn assemble(
+        config: RpcConfig,
+        backend: RpcBackend,
+        mempool: Arc<RwLock<Mempool>>,
+        faucet: Option<Mutex<FaucetRuntime>>,
+        faucet_address: Option<Address>,
+        tx_broadcast: Option<mpsc::UnboundedSender<Transaction>>,
+    ) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        Self {
+            config,
+            backend,
+            mempool,
+            faucet,
+            faucet_address,
+            events,
+            tx_broadcast,
+            active_peers: Arc::new(AtomicUsize::new(0)),
+            started_at: Instant::now(),
+            tx_limiter: KeyedRateLimiter::new(
+                config.max_write_requests_per_min,
+                config.max_tracked_clients,
+            ),
+            faucet_limiter: KeyedRateLimiter::new(
+                config.max_faucet_requests_per_min,
+                config.max_tracked_clients,
+            ),
+            status_cache: Mutex::new(None),
+            summary_cache: Mutex::new(BTreeMap::new()),
+            mempool_snapshot: Mutex::new(None),
+            mempool_generation: AtomicU64::new(0),
+        }
+    }
 }
 
 impl RpcService {
@@ -126,50 +267,21 @@ impl RpcService {
             )));
         }
 
-        let (faucet_runtime, faucet_address) = match faucet {
-            Some(faucet_cfg) => {
-                if config.network == Network::MainnetReserved {
-                    return Err(RpcError::FaucetDisabled(
-                        "faucet cannot be enabled on MainnetReserved".into(),
-                    ));
-                }
-                if faucet_cfg.drip_amount == 0 {
-                    return Err(RpcError::BadRequest(
-                        "faucet drip_amount must be greater than zero".into(),
-                    ));
-                }
-                let addr = Address::from_public_key(faucet_cfg.keypair.public_key());
-                (
-                    Some(Mutex::new(FaucetRuntime {
-                        config: faucet_cfg,
-                        address: addr,
-                        last_drip_by_addr: HashMap::new(),
-                    })),
-                    Some(addr),
-                )
-            }
-            None => (None, None),
-        };
+        let (faucet_runtime, faucet_address) = build_faucet(&config, faucet)?;
 
         let mut mempool_cfg = MempoolConfig::new(chain_cfg.chain_id);
         mempool_cfg.min_tx_fee = chain_cfg.min_tx_fee;
         let mempool = Mempool::new(mempool_cfg);
 
-        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-
         Ok(Self {
-            inner: Arc::new(RpcServiceInner {
+            inner: Arc::new(RpcServiceInner::assemble(
                 config,
-                backend: RpcBackend::SingleNode(Mutex::new(engine)),
-                mempool: Arc::new(RwLock::new(mempool)),
-                faucet: faucet_runtime,
+                RpcBackend::SingleNode(Mutex::new(engine)),
+                Arc::new(RwLock::new(mempool)),
+                faucet_runtime,
                 faucet_address,
-                events,
-                tx_broadcast: None,
-                active_peers: Arc::new(AtomicUsize::new(0)),
-                started_at: Instant::now(),
-                rate_limiter: Mutex::new(VecDeque::new()),
-            }),
+                None,
+            )),
         })
     }
 
@@ -192,46 +304,17 @@ impl RpcService {
             )));
         }
 
-        let (faucet_runtime, faucet_address) = match faucet {
-            Some(faucet_cfg) => {
-                if config.network == Network::MainnetReserved {
-                    return Err(RpcError::FaucetDisabled(
-                        "faucet cannot be enabled on MainnetReserved".into(),
-                    ));
-                }
-                if faucet_cfg.drip_amount == 0 {
-                    return Err(RpcError::BadRequest(
-                        "faucet drip_amount must be greater than zero".into(),
-                    ));
-                }
-                let addr = Address::from_public_key(faucet_cfg.keypair.public_key());
-                (
-                    Some(Mutex::new(FaucetRuntime {
-                        config: faucet_cfg,
-                        address: addr,
-                        last_drip_by_addr: HashMap::new(),
-                    })),
-                    Some(addr),
-                )
-            }
-            None => (None, None),
-        };
-
-        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (faucet_runtime, faucet_address) = build_faucet(&config, faucet)?;
 
         Ok(Self {
-            inner: Arc::new(RpcServiceInner {
+            inner: Arc::new(RpcServiceInner::assemble(
                 config,
-                backend: RpcBackend::BftShared { store },
+                RpcBackend::BftShared { store },
                 mempool,
-                faucet: faucet_runtime,
+                faucet_runtime,
                 faucet_address,
-                events,
                 tx_broadcast,
-                active_peers: Arc::new(AtomicUsize::new(0)),
-                started_at: Instant::now(),
-                rate_limiter: Mutex::new(VecDeque::new()),
-            }),
+            )),
         })
     }
 
@@ -243,6 +326,8 @@ impl RpcService {
             RpcBackend::BftShared { .. } => ConsensusMode::TendermintBft,
         };
         let summary = block_to_summary(block, self.inner.config.network, mode)?;
+        self.mark_mempool_changed();
+        self.cache_summary(&summary);
         let _ = self.inner.events.send(ChainEvent::NewBlock {
             height: summary.height,
             hash: summary.hash,
@@ -255,6 +340,12 @@ impl RpcService {
 
     pub fn network(&self) -> Network {
         self.inner.config.network
+    }
+
+    /// Whether this service drives an in-process single-node engine (`true`) or reads a store
+    /// finalized by an external Tendermint BFT loop (`false`).
+    pub fn is_single_node(&self) -> bool {
+        matches!(self.inner.backend, RpcBackend::SingleNode(_))
     }
 
     pub fn config(&self) -> RpcConfig {
@@ -299,69 +390,19 @@ impl RpcService {
     }
 
     /// Full chain, supply, mempool, and real throughput snapshot for `GET /api/v1/status`.
+    ///
+    /// The expensive parts (world-state supply sum and the throughput window) depend only on
+    /// the chain tip, so they are computed once per tip hash and served from cache afterwards.
     pub fn status(&self) -> Result<NetworkStatusDto, RpcError> {
-        let (meta, tip, circulating_supply_atomic, mode, avg_block_time_ms, recent_tps, mempool_tx_count, mempool_bytes) =
+        let (meta, derived, mode, mempool_tx_count, mempool_bytes) =
             self.with_store(|store, mode| {
                 let meta = store.chain_meta()?;
-                let tip = store.get_tip_block()?;
-                let state = store.load_world_state()?;
-                let circulating_supply_atomic = state.total_circulating_supply()?;
-
-                // Compute real avg_block_time_ms & recent_tps ONLY from actual committed block headers.
-                let (avg_block_time_ms, recent_tps) = if meta.tip_height < 2 {
-                    (None, 0.0)
-                } else {
-                    let first_height = meta
-                        .tip_height
-                        .saturating_sub(THROUGHPUT_WINDOW_BLOCKS - 1)
-                        .max(1);
-                    let first_block = store
-                        .get_block_by_height(first_height)?
-                        .ok_or_else(|| {
-                            RpcError::Internal(format!(
-                                "missing committed block at height {first_height}"
-                            ))
-                        })?;
-
-                    let intervals = meta.tip_height - first_height;
-                    let elapsed_ms = tip
-                        .header
-                        .timestamp_ms
-                        .saturating_sub(first_block.header.timestamp_ms);
-
-                    let mut window_txs: u64 = 0;
-                    for h in (first_height + 1)..=meta.tip_height {
-                        if h == meta.tip_height {
-                            window_txs = window_txs.saturating_add(u64::from(tip.header.tx_count));
-                        } else if let Some(b) = store.get_block_by_height(h)? {
-                            window_txs = window_txs.saturating_add(u64::from(b.header.tx_count));
-                        }
-                    }
-
-                    let avg_ms = elapsed_ms as f64 / intervals as f64;
-                    let tps = if elapsed_ms > 0 {
-                        (window_txs as f64) / (elapsed_ms as f64 / 1000.0)
-                    } else {
-                        0.0
-                    };
-                    (Some(avg_ms), tps)
-                };
-
+                let derived = self.tip_derived_status(store, &meta)?;
                 let (mempool_tx_count, mempool_bytes) = {
                     let mp = self.lock_mempool_read()?;
                     (mp.len(), mp.total_bytes())
                 };
-
-                Ok((
-                    meta,
-                    tip,
-                    circulating_supply_atomic,
-                    mode,
-                    avg_block_time_ms,
-                    recent_tps,
-                    mempool_tx_count,
-                    mempool_bytes,
-                ))
+                Ok((meta, derived, mode, mempool_tx_count, mempool_bytes))
             })?;
 
         Ok(NetworkStatusDto {
@@ -374,9 +415,9 @@ impl RpcService {
             tip_height: meta.tip_height,
             tip_hash: meta.tip_hash.to_hex(),
             genesis_hash: meta.genesis_hash.to_hex(),
-            state_root: tip.header.state_root.to_hex(),
-            circulating_supply_atomic,
-            circulating_supply_elv: format_elv(circulating_supply_atomic),
+            state_root: derived.state_root,
+            circulating_supply_atomic: derived.circulating_supply_atomic,
+            circulating_supply_elv: format_elv(derived.circulating_supply_atomic),
             max_supply_atomic: MAX_SUPPLY_ATOMIC,
             max_supply_elv: format_elv(MAX_SUPPLY_ATOMIC),
             total_burned_atomic: meta.total_burned,
@@ -386,15 +427,87 @@ impl RpcService {
             mempool_bytes,
             active_peers: self.inner.active_peers.load(Ordering::Relaxed),
             finality_status: finality_status_str(mode),
-            avg_block_time_ms,
-            recent_tps,
+            avg_block_time_ms: derived.avg_block_time_ms,
+            recent_tps: derived.recent_tps,
             uptime_secs: self.inner.started_at.elapsed().as_secs(),
             faucet_enabled: self.faucet_enabled(),
         })
     }
 
+    /// Returns the tip-dependent status fields, recomputing them only when the tip changed.
+    /// The cache lock is held while recomputing so concurrent callers wait instead of each
+    /// loading the full world state.
+    fn tip_derived_status(
+        &self,
+        store: &RedbLedgerStore,
+        meta: &eleva_storage::ChainMetadata,
+    ) -> Result<TipDerivedStatus, RpcError> {
+        let mut cache = self
+            .inner
+            .status_cache
+            .lock()
+            .map_err(|_| RpcError::Internal("status cache lock poisoned".into()))?;
+        if let Some(cached) = cache.as_ref()
+            && cached.tip_hash == meta.tip_hash
+        {
+            return Ok(cached.clone());
+        }
+
+        let tip = store.get_tip_block()?;
+        let state = store.load_world_state()?;
+        let circulating_supply_atomic = state.total_circulating_supply()?;
+        drop(state);
+
+        // Compute real avg_block_time_ms & recent_tps ONLY from actual committed block headers.
+        let (avg_block_time_ms, recent_tps) = if meta.tip_height < 2 {
+            (None, 0.0)
+        } else {
+            let first_height = meta
+                .tip_height
+                .saturating_sub(THROUGHPUT_WINDOW_BLOCKS - 1)
+                .max(1);
+            let first_block = store.get_block_by_height(first_height)?.ok_or_else(|| {
+                RpcError::Internal(format!("missing committed block at height {first_height}"))
+            })?;
+
+            let intervals = meta.tip_height - first_height;
+            let elapsed_ms = tip
+                .header
+                .timestamp_ms
+                .saturating_sub(first_block.header.timestamp_ms);
+
+            let mut window_txs: u64 = 0;
+            for h in (first_height + 1)..=meta.tip_height {
+                if h == meta.tip_height {
+                    window_txs = window_txs.saturating_add(u64::from(tip.header.tx_count));
+                } else if let Some(b) = store.get_block_by_height(h)? {
+                    window_txs = window_txs.saturating_add(u64::from(b.header.tx_count));
+                }
+            }
+
+            let avg_ms = elapsed_ms as f64 / intervals as f64;
+            let tps = if elapsed_ms > 0 {
+                (window_txs as f64) / (elapsed_ms as f64 / 1000.0)
+            } else {
+                0.0
+            };
+            (Some(avg_ms), tps)
+        };
+
+        let derived = TipDerivedStatus {
+            tip_hash: meta.tip_hash,
+            state_root: tip.header.state_root.to_hex(),
+            circulating_supply_atomic,
+            avg_block_time_ms,
+            recent_tps,
+        };
+        *cache = Some(derived.clone());
+        Ok(derived)
+    }
+
     /// Returns up to `limit` committed blocks in descending height order starting from `from_height`
-    /// (defaults to current chain tip).
+    /// (defaults to current chain tip). Summaries of committed blocks are cached, so repeated
+    /// polling does not re-decode full blocks.
     pub fn latest_blocks(
         &self,
         limit: usize,
@@ -414,8 +527,12 @@ impl RpcService {
             let mut out = Vec::with_capacity(capped);
             let mut h = start;
             loop {
-                if let Some(block) = store.get_block_by_height(h)? {
-                    out.push(block_to_summary(&block, network, mode)?);
+                if let Some(summary) = self.cached_summary(h) {
+                    out.push(summary);
+                } else if let Some(block) = store.get_block_by_height(h)? {
+                    let summary = block_to_summary(&block, network, mode)?;
+                    self.cache_summary(&summary);
+                    out.push(summary);
                 }
                 if out.len() >= capped || h == 0 {
                     break;
@@ -424,6 +541,25 @@ impl RpcService {
             }
             Ok(out)
         })
+    }
+
+    fn cached_summary(&self, height: u64) -> Option<BlockSummaryDto> {
+        self.inner
+            .summary_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&height).cloned())
+    }
+
+    fn cache_summary(&self, summary: &BlockSummaryDto) {
+        if let Ok(mut cache) = self.inner.summary_cache.lock() {
+            while cache.len() >= BLOCK_SUMMARY_CACHE_CAP {
+                if cache.pop_first().is_none() {
+                    break;
+                }
+            }
+            cache.insert(summary.height, summary.clone());
+        }
     }
 
     /// Looks up a committed block by decimal height (e.g. `"0"`, `"42"`) or 96-char SHA-384 hex hash.
@@ -465,8 +601,19 @@ impl RpcService {
         })
     }
 
-    /// Returns up to `limit` most recently committed transactions across descending blocks.
+    /// Returns up to `limit` most recently committed transactions across descending blocks,
+    /// scanning at most [`MAX_RECENT_TX_BLOCK_SCAN`] blocks below the tip.
     pub fn recent_transactions(&self, limit: usize) -> Result<Vec<TransactionDto>, RpcError> {
+        self.recent_transactions_before(limit, None)
+    }
+
+    /// Like [`Self::recent_transactions`], but starts scanning at `from_height` (inclusive) so
+    /// callers can page further back than one scan window.
+    pub fn recent_transactions_before(
+        &self,
+        limit: usize,
+        from_height: Option<u64>,
+    ) -> Result<Vec<TransactionDto>, RpcError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -475,23 +622,29 @@ impl RpcService {
         self.with_store(|store, mode| {
             let meta = store.chain_meta()?;
             let mut out = Vec::with_capacity(capped);
-            let mut h = meta.tip_height;
+            let mut h = from_height
+                .map(|h| h.min(meta.tip_height))
+                .unwrap_or(meta.tip_height);
             let mut scanned: u64 = 0;
 
             while h > 0 && out.len() < capped && scanned < MAX_RECENT_TX_BLOCK_SCAN {
-                if let Some(block) = store.get_block_by_height(h)?
-                    && !block.transactions.is_empty()
-                {
-                    let block_hash = block.hash()?;
-                    for tx in block.transactions.iter().rev() {
-                        out.push(tx_to_dto(
-                            tx,
-                            network,
-                            Some((block.header.height, &block_hash, mode)),
-                            None,
-                        )?);
-                        if out.len() >= capped {
-                            break;
+                // Cached summaries let us skip empty blocks without decoding them.
+                let known_empty = self.cached_summary(h).is_some_and(|s| s.tx_count == 0);
+                if !known_empty && let Some(block) = store.get_block_by_height(h)? {
+                    if block.transactions.is_empty() {
+                        self.cache_summary(&block_to_summary(&block, network, mode)?);
+                    } else {
+                        let block_hash = block.hash()?;
+                        for tx in block.transactions.iter().rev() {
+                            out.push(tx_to_dto(
+                                tx,
+                                network,
+                                Some((block.header.height, &block_hash, mode)),
+                                None,
+                            )?);
+                            if out.len() >= capped {
+                                break;
+                            }
                         }
                     }
                 }
@@ -539,46 +692,92 @@ impl RpcService {
         )))
     }
 
-    /// Queries balance, replay nonce, confirmed history, and pending transactions for a Bech32m address.
+    /// Queries balance, replay nonce, the newest [`DEFAULT_ACCOUNT_TX_LIMIT`] confirmed
+    /// transactions, and pending transactions for a Bech32m address.
     pub fn account_by_address(&self, address_str: &str) -> Result<AccountDto, RpcError> {
+        self.account_page(address_str, DEFAULT_ACCOUNT_TX_LIMIT, 0)
+    }
+
+    /// Paginated account query: returns at most `limit` (capped at [`MAX_PAGE_LIMIT`]) confirmed
+    /// transactions, newest first, skipping the `offset` newest ones. Each referenced block is
+    /// decoded at most once per call, and pending transactions come from a shared, briefly
+    /// cached mempool snapshot (capped at [`MAX_ACCOUNT_PENDING_TXS`]).
+    pub fn account_page(
+        &self,
+        address_str: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<AccountDto, RpcError> {
         let addr = self.parse_network_address(address_str)?;
         let network = self.inner.config.network;
         let address_bech32m = addr.to_bech32m(network)?;
+        let capped = limit.min(MAX_PAGE_LIMIT);
 
         let (acct, confirmed_tx_count, confirmed_txs) = self.with_store(|store, mode| {
             let acct = store.get_account(&addr)?;
+            // NOTE: the storage API returns the full id list; only the requested page is decoded.
             let tx_ids = store.get_account_tx_ids(&addr)?;
             let total_count = tx_ids.len();
 
-            let mut txs = Vec::with_capacity(total_count.min(MAX_PAGE_LIMIT));
-            for tx_id in tx_ids.iter().rev().take(MAX_PAGE_LIMIT) {
-                if let Some((tx, loc)) = store.get_transaction(tx_id)? {
-                    txs.push(tx_to_dto(
-                        &tx,
-                        network,
-                        Some((loc.block_height, &loc.block_hash, mode)),
-                        None,
-                    )?);
+            let mut txs = Vec::with_capacity(capped);
+            let mut block_cache: HashMap<u64, (Block, Hash384)> = HashMap::new();
+            for tx_id in tx_ids.iter().rev().skip(offset).take(capped) {
+                let Some(loc) = store.get_tx_location(tx_id)? else {
+                    continue;
+                };
+                let (block, hash) = match block_cache.entry(loc.block_height) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let Some(block) = store.get_block_by_height(loc.block_height)? else {
+                            continue;
+                        };
+                        let hash = block.hash()?;
+                        e.insert((block, hash))
+                    }
+                };
+                let (block, hash) = (&*block, &*hash);
+                if *hash != loc.block_hash {
+                    return Err(RpcError::Internal(format!(
+                        "tx index block hash mismatch for {tx_id} at height {}",
+                        loc.block_height
+                    )));
                 }
+                let Some(tx) = usize::try_from(loc.tx_index)
+                    .ok()
+                    .and_then(|i| block.transactions.get(i))
+                else {
+                    continue;
+                };
+                if tx.tx_id()? != *tx_id {
+                    return Err(RpcError::Internal(format!(
+                        "tx index mismatch for {tx_id} at height {}",
+                        loc.block_height
+                    )));
+                }
+                txs.push(tx_to_dto(
+                    tx,
+                    network,
+                    Some((loc.block_height, hash, mode)),
+                    None,
+                )?);
             }
             Ok((acct, total_count, txs))
         })?;
 
-        let pending_txs = {
-            let mp = self.lock_mempool_read()?;
-            let mut pending = Vec::new();
-            for entry in mp.list_pending(mp.len()) {
-                if entry.tx.unsigned.sender == addr || entry.tx.unsigned.recipient == addr {
-                    pending.push(tx_to_dto(
-                        &entry.tx,
-                        network,
-                        None,
-                        Some((entry.tx_id, entry.encoded_bytes)),
-                    )?);
-                }
-            }
-            pending
-        };
+        let snapshot = self.mempool_snapshot()?;
+        let mut pending_txs = Vec::new();
+        for entry in snapshot
+            .iter()
+            .filter(|e| e.tx.unsigned.sender == addr || e.tx.unsigned.recipient == addr)
+            .take(MAX_ACCOUNT_PENDING_TXS)
+        {
+            pending_txs.push(tx_to_dto(
+                &entry.tx,
+                network,
+                None,
+                Some((entry.tx_id, entry.encoded_bytes)),
+            )?);
+        }
 
         Ok(AccountDto {
             address_bech32m,
@@ -595,11 +794,11 @@ impl RpcService {
     /// Returns live mempool telemetry and up to `limit` fee-prioritized pending transactions.
     pub fn mempool_view(&self, limit: usize) -> Result<MempoolDto, RpcError> {
         let network = self.inner.config.network;
-        let mp = self.lock_mempool_read()?;
-        let stats = mp.stats();
+        let stats = self.lock_mempool_read()?.stats();
         let capped = limit.min(MAX_MEMPOOL_VIEW_LIMIT);
-        let mut pending = Vec::with_capacity(capped.min(stats.tx_count));
-        for entry in mp.list_pending(capped) {
+        let snapshot = self.mempool_snapshot()?;
+        let mut pending = Vec::with_capacity(capped.min(snapshot.len()));
+        for entry in snapshot.iter().take(capped) {
             pending.push(tx_to_dto(
                 &entry.tx,
                 network,
@@ -610,21 +809,82 @@ impl RpcService {
         Ok(MempoolDto { stats, pending })
     }
 
+    /// Fee-ordered copy of the mempool shared by read queries. It is rebuilt when this service
+    /// changed the mempool, when its size changed, or after [`MEMPOOL_SNAPSHOT_TTL`], so a flood
+    /// of read requests costs at most one full copy per interval.
+    fn mempool_snapshot(&self) -> Result<Arc<Vec<MempoolEntry>>, RpcError> {
+        let mut cache = self
+            .inner
+            .mempool_snapshot
+            .lock()
+            .map_err(|_| RpcError::Internal("mempool snapshot lock poisoned".into()))?;
+        let generation = self.inner.mempool_generation.load(Ordering::Acquire);
+        let mp = self.lock_mempool_read()?;
+        let (len, total_bytes) = (mp.len(), mp.total_bytes());
+        if let Some(snap) = cache.as_ref()
+            && snap.generation == generation
+            && snap.len == len
+            && snap.total_bytes == total_bytes
+            && snap.taken_at.elapsed() < MEMPOOL_SNAPSHOT_TTL
+        {
+            return Ok(Arc::clone(&snap.entries));
+        }
+        let entries = Arc::new(mp.list_pending(len));
+        drop(mp);
+        *cache = Some(MempoolSnapshot {
+            taken_at: Instant::now(),
+            generation,
+            len,
+            total_bytes,
+            entries: Arc::clone(&entries),
+        });
+        Ok(entries)
+    }
+
+    fn mark_mempool_changed(&self) {
+        self.inner.mempool_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Decodes a canonical ECBE hex-encoded signed transaction, validates its ML-DSA-87 signature
     /// and account state, admits it to the [`Mempool`], broadcasts [`ChainEvent::PendingTx`],
     /// and auto-seals if configured.
+    ///
+    /// In-process convenience wrapper charging the local client budget; network handlers use
+    /// [`Self::submit_raw_tx_hex_from`].
     pub fn submit_raw_tx_hex(&self, raw_tx_hex: &str) -> Result<SubmitTxResponse, RpcError> {
-        self.check_write_rate_limit()?;
+        self.submit_raw_tx_hex_for(ClientKey::LOCAL, raw_tx_hex)
+    }
 
+    /// Submits a raw transaction on behalf of the client at `client_ip`.
+    ///
+    /// The per-client submission budget is charged only after the transaction decodes, so
+    /// malformed input is rejected cheaply and never consumes budget.
+    pub fn submit_raw_tx_hex_from(
+        &self,
+        client_ip: IpAddr,
+        raw_tx_hex: &str,
+    ) -> Result<SubmitTxResponse, RpcError> {
+        self.submit_raw_tx_hex_for(ClientKey::from_ip(client_ip), raw_tx_hex)
+    }
+
+    pub(crate) fn submit_raw_tx_hex_for(
+        &self,
+        client: ClientKey,
+        raw_tx_hex: &str,
+    ) -> Result<SubmitTxResponse, RpcError> {
         let clean = strip_hex_prefix(raw_tx_hex.trim());
         if clean.is_empty() {
-            return Err(RpcError::BadRequest(
-                "raw_tx_hex must not be empty".into(),
-            ));
+            return Err(RpcError::BadRequest("raw_tx_hex must not be empty".into()));
         }
-        let raw_bytes = hex::decode(clean)
-            .map_err(|e| RpcError::BadRequest(format!("invalid hex encoding in raw_tx_hex: {e}")))?;
+        let raw_bytes = hex::decode(clean).map_err(|e| {
+            RpcError::BadRequest(format!("invalid hex encoding in raw_tx_hex: {e}"))
+        })?;
         let tx = Transaction::decode_canonical(&raw_bytes)?;
+
+        // Cheap validation passed: charge this client's budget before signature verification.
+        if !self.inner.tx_limiter.check(client) {
+            return Err(RpcError::RateLimited);
+        }
         let encoded_bytes = raw_bytes.len();
         let tx_id = tx.tx_id()?;
         let network = self.inner.config.network;
@@ -644,6 +904,7 @@ impl RpcService {
             mp.submit(tx, sender_acct)?;
             Ok(())
         })?;
+        self.mark_mempool_changed();
 
         if let Some(ref gossip_tx) = self.inner.tx_broadcast {
             let _ = gossip_tx.send(tx_for_gossip);
@@ -706,6 +967,8 @@ impl RpcService {
             let sealed = engine.seal_block(selected, ts)?;
             let updated_state = engine.world_state()?;
             mp.prune_committed(&sealed.block, &updated_state);
+            drop(mp);
+            self.mark_mempool_changed();
 
             let summary = block_to_summary(&sealed.block, network, mode)?;
             let event = ChainEvent::NewBlock {
@@ -723,9 +986,29 @@ impl RpcService {
     }
 
     /// Signs and submits a real ML-DSA-87 testnet/devnet faucet drip to `address_str`, enforces
-    /// per-address cooldown and write rate limits, admits the tx to the mempool, and seals
-    /// immediately so wallet balances update promptly.
+    /// per-address and per-client cooldowns, the global daily cap and the per-client request
+    /// budget, admits the tx to the mempool, and seals immediately so wallet balances update.
+    ///
+    /// In-process convenience wrapper charging the local client; network handlers use
+    /// [`Self::request_faucet_from`].
     pub fn request_faucet(&self, address_str: &str) -> Result<FaucetResponse, RpcError> {
+        self.request_faucet_for(ClientKey::LOCAL, address_str)
+    }
+
+    /// Faucet drip requested by the client at `client_ip`.
+    pub fn request_faucet_from(
+        &self,
+        client_ip: IpAddr,
+        address_str: &str,
+    ) -> Result<FaucetResponse, RpcError> {
+        self.request_faucet_for(ClientKey::from_ip(client_ip), address_str)
+    }
+
+    pub(crate) fn request_faucet_for(
+        &self,
+        client: ClientKey,
+        address_str: &str,
+    ) -> Result<FaucetResponse, RpcError> {
         if self.inner.config.network == Network::MainnetReserved {
             return Err(RpcError::FaucetDisabled(
                 "faucet is permanently disabled on MainnetReserved".into(),
@@ -737,11 +1020,14 @@ impl RpcService {
             ));
         };
 
-        self.check_write_rate_limit()?;
-
+        // Cheap validation first: malformed addresses never consume budget.
         let recipient = self.parse_network_address(address_str)?;
         let network = self.inner.config.network;
         let recipient_bech32m = recipient.to_bech32m(network)?;
+
+        if !self.inner.faucet_limiter.check(client) {
+            return Err(RpcError::RateLimited);
+        }
 
         let (tx_id, drip_amount, pending_event) = {
             let mut faucet = faucet_mutex
@@ -750,15 +1036,37 @@ impl RpcService {
 
             let now = Instant::now();
             let cooldown = Duration::from_secs(faucet.config.cooldown_secs);
-            if let Some(&last_drip) = faucet.last_drip_by_addr.get(&recipient) {
-                let elapsed = now.saturating_duration_since(last_drip);
-                if elapsed < cooldown {
-                    let retry_after_secs = cooldown
-                        .saturating_sub(elapsed)
-                        .as_secs()
-                        .max(1);
-                    return Err(RpcError::FaucetCooldown { retry_after_secs });
-                }
+            let wait = faucet
+                .last_drip_by_addr
+                .remaining(&recipient, cooldown, now)
+                .into_iter()
+                .chain(faucet.last_drip_by_client.remaining(&client, cooldown, now))
+                .max();
+            if let Some(wait) = wait {
+                return Err(RpcError::FaucetCooldown {
+                    retry_after_secs: wait.as_secs().max(1),
+                });
+            }
+
+            if now.saturating_duration_since(faucet.day_started) >= FAUCET_DAY {
+                faucet.day_started = now;
+                faucet.drips_today = 0;
+            }
+            if faucet.drips_today >= self.inner.config.max_faucet_drips_per_day {
+                let retry_after_secs = FAUCET_DAY
+                    .saturating_sub(now.saturating_duration_since(faucet.day_started))
+                    .as_secs()
+                    .max(1);
+                return Err(RpcError::FaucetExhausted { retry_after_secs });
+            }
+
+            if !faucet.last_drip_by_addr.has_room(&recipient, cooldown, now)
+                || !faucet.last_drip_by_client.has_room(&client, cooldown, now)
+            {
+                // Tracking tables are full of entries still inside their cooldown.
+                return Err(RpcError::FaucetCooldown {
+                    retry_after_secs: cooldown.as_secs().max(1),
+                });
             }
 
             let faucet_addr = faucet.address;
@@ -790,12 +1098,16 @@ impl RpcService {
                 let tx_id = mp.submit(signed, faucet_acct)?;
                 Ok((tx_id, meta.min_tx_fee, tx_for_gossip))
             })?;
+            self.mark_mempool_changed();
 
             if let Some(ref gossip_tx) = self.inner.tx_broadcast {
                 let _ = gossip_tx.send(signed_for_gossip);
             }
 
-            faucet.last_drip_by_addr.insert(recipient, Instant::now());
+            let drip_time = Instant::now();
+            faucet.last_drip_by_addr.record(recipient, drip_time);
+            faucet.last_drip_by_client.record(client, drip_time);
+            faucet.drips_today = faucet.drips_today.saturating_add(1);
 
             let event = ChainEvent::PendingTx {
                 tx_id: tx_id.to_hex(),
@@ -812,8 +1124,9 @@ impl RpcService {
         // Seal immediately so wallet users see their faucet funds confirmed promptly.
         let _ = self.seal_pending_block()?;
 
-        let block_height =
-            self.with_store(|store, _| Ok(store.get_tx_location(&tx_id)?.map(|loc| loc.block_height)))?;
+        let block_height = self.with_store(|store, _| {
+            Ok(store.get_tx_location(&tx_id)?.map(|loc| loc.block_height))
+        })?;
 
         Ok(FaucetResponse {
             tx_id: tx_id.to_hex(),
@@ -822,28 +1135,6 @@ impl RpcService {
             amount_elv: format_elv(drip_amount),
             block_height,
         })
-    }
-
-    fn check_write_rate_limit(&self) -> Result<(), RpcError> {
-        let mut queue = self
-            .inner
-            .rate_limiter
-            .lock()
-            .map_err(|_| RpcError::Internal("rate limiter lock poisoned".into()))?;
-        let now = Instant::now();
-        let window = Duration::from_secs(60);
-        while let Some(&front) = queue.front() {
-            if now.saturating_duration_since(front) >= window {
-                queue.pop_front();
-            } else {
-                break;
-            }
-        }
-        if queue.len() >= self.inner.config.max_write_requests_per_min as usize {
-            return Err(RpcError::RateLimited);
-        }
-        queue.push_back(now);
-        Ok(())
     }
 
     fn parse_network_address(&self, input: &str) -> Result<Address, RpcError> {
