@@ -1,8 +1,6 @@
 import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Check,
-  Copy,
   Eye,
   EyeOff,
   KeyRound,
@@ -57,7 +55,6 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
   // Mandatory one-time 24-word backup gate after create_wallet
   const [pendingCreation, setPendingCreation] =
     useState<CreateWalletResponse | null>(null);
-  const [copiedMnemonic, setCopiedMnemonic] = useState(false);
   const [backupConfirmedCheckbox, setBackupConfirmedCheckbox] = useState(false);
   const [verifyWordInput, setVerifyWordInput] = useState("");
 
@@ -176,13 +173,6 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
     onUnlocked(accounts);
   };
 
-  const handleCopyMnemonic = async () => {
-    if (!pendingCreation) return;
-    await navigator.clipboard.writeText(pendingCreation.mnemonic_once);
-    setCopiedMnemonic(true);
-    window.setTimeout(() => setCopiedMnemonic(false), 2500);
-  };
-
   // Step 2 of Create Wallet: Mandatory 24-Word Mnemonic Backup Gate
   if (pendingCreation) {
     const canEnter =
@@ -220,15 +210,12 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
             ))}
           </div>
 
+          {/* No clipboard copy: the system clipboard is readable by other apps and often
+              synced or logged by clipboard managers. Write the words down by hand. */}
           <div className="row-between gap-sm">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={handleCopyMnemonic}
-            >
-              {copiedMnemonic ? <Check size={15} /> : <Copy size={15} />}
-              {copiedMnemonic ? "Copied to Clipboard" : "Copy Phrase (Store Offline)"}
-            </button>
+            <span className="muted text-xs">
+              Write these words down on paper; they are not copied to the clipboard.
+            </span>
             <span className="muted text-xs">
               Encrypted vault saved on disk &middot; {pendingCreation.network} ({pendingCreation.chain_id_hex})
             </span>

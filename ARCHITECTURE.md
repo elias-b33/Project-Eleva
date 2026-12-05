@@ -56,7 +56,7 @@ Strict acyclic dependency layering prevents circular imports and isolates crypto
 - `eleva-storage` depends on `eleva-core` and `redb`. Exposes an abstract `LedgerStore` trait so alternative backends (e.g., `RocksDB` on Linux servers) remain pluggable without changing consensus or node code.
 - `eleva-consensus` depends on `eleva-core` and `eleva-storage`.
 - `eleva-node` composes storage, consensus, mempool (M3), RPC (M3), and P2P networking (M4).
-- `apps/wallet` (M5) links `eleva-crypto` and `eleva-core` directly inside the Tauri Rust process so private keys **never** cross into WebView JavaScript memory.
+- `apps/wallet` (M5) links `eleva-crypto` and `eleva-core` directly inside the Tauri Rust process so private keys and the master seed never cross into WebView JavaScript memory. The 24-word recovery phrase is the exception: it is shown in the WebView once at creation and typed into it on recovery.
 
 ---
 

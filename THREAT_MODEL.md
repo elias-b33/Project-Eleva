@@ -14,7 +14,7 @@ We analyze five adversary classes:
 5. **Supply-Chain Adversary**: Attempts to inject backdoors via compromised third-party crates, unpinned dependencies, or malicious build artifacts.
 
 **Trust Boundaries**:
-- **TB-1 (Wallet Keystore Boundary)**: Private keys live strictly inside encrypted local storage and Rust memory (`Zeroizing`); never transmitted over RPC/P2P or exposed to WebView JS.
+- **TB-1 (Wallet Keystore Boundary)**: Private keys and the HD master seed live only inside encrypted local storage and Rust memory (`Zeroizing`); they are never transmitted over RPC/P2P and no IPC command returns them to WebView JS. **Exception:** the 24-word recovery phrase does pass through the WebView: once when `create_wallet` returns it for the user to write down, and whenever the user types it into the recovery form. Script running in the WebView at those moments (e.g. via XSS or a malicious dependency) can read it. The phrase is not copied to the clipboard and is not persisted by the UI.
 - **TB-2 (Node Untrusted Input Boundary)**: All P2P messages, RPC inputs, and deserialized transactions/blocks are untrusted until ECBE decoding, bounds checks, and ML-DSA-87 verification succeed.
 - **TB-3 (Persistence Boundary)**: Disk files (`redb`) may be interrupted mid-write by crash/power loss or tampered with offline; startup audits re-verify state roots and invariants.
 
@@ -110,7 +110,8 @@ We analyze five adversary classes:
     1. Secret keys (`4,896 B`) and seeds (`32 B`) wrapped in `Zeroizing` buffers wiped on drop.
     2. Custom `Debug` implementations strictly redact all secret fields (`"<REDACTED>"`); unit tests assert secret bytes never appear in formatted output.
     3. Keystore encrypted at rest using **Argon2id** (`64 MiB`, `t=3`, `p=1`) + **AES-256-GCM** with fresh OS CSPRNG salt and 96-bit nonce.
-  - **[IMPLEMENTED — M5]**: Tauri v2 desktop wallet (`apps/wallet/`) performs all BIP-39 generation, HKDF-SHA384 derivation, Argon2id+AES-256-GCM vault decryption, and ML-DSA-87 signing exclusively inside the Rust backend (`Zeroizing` memory wiped on lock); private keys never cross IPC to the frontend UI, verified by automated secret-leakage tests (`8/8` passing), and a mandatory confirmation modal displays exact recipient, amount, fee, nonce, `chain_id`, and `ML-DSA-87` badge before signing.
+  - **[IMPLEMENTED — M5]**: Tauri v2 desktop wallet (`apps/wallet/`) performs all BIP-39 generation, HKDF-SHA384 derivation, Argon2id+AES-256-GCM vault decryption, and ML-DSA-87 signing exclusively inside the Rust backend (`Zeroizing` memory wiped on lock); private keys never cross IPC to the frontend UI (the recovery phrase does, at creation and recovery; see TB-1), verified by automated secret-leakage tests, and a mandatory confirmation modal displays exact recipient, amount, fee, nonce, `chain_id`, and `ML-DSA-87` badge before signing.
+  - **[IMPLEMENTED — audit hardening]**: Vault file format v2 authenticates the network, RPC URL and account list as AES-GCM associated data (v1 files migrate on unlock); the vault is written atomically with mode `0600`; Argon2id parameters read from disk are capped (`m ≤ 256 MiB`, `t ≤ 16`, `p ≤ 16`); remote RPC URLs must be `https://` (plain `http://` only for loopback); signing accepts only a backend-held, single-use preview id that expires after 120 s, with a fee ceiling of 1000× the node minimum fee; exporting a key backup requires the vault password again; the UI auto-locks after 10 minutes without input.
 - **Residual Risk**: Compromised host OS / root malware / physical cold-boot attacks can always inspect active process memory; hardware wallet / HSM signing is a future enhancement.
 
 ### T13. Dependency Supply-Chain Attacks

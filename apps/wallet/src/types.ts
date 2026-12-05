@@ -41,6 +41,8 @@ export interface EncryptedBackupResponse {
 }
 
 export interface TransferConfirmationPreview {
+  /** Backend handle for the exact reviewed transfer; single use, expires after ~2 minutes. */
+  preview_id: string;
   account_index: number;
   sender: string;
   recipient: string;
