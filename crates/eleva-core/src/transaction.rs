@@ -1,5 +1,5 @@
 use crate::codec::{CanonicalCodec, Decoder, Encoder};
-use crate::constants::{MAX_MEMO_BYTES, MAX_TX_BYTES, PROTOCOL_VERSION_V1};
+use crate::constants::{MAX_MEMO_BYTES, PROTOCOL_VERSION_V1, max_tx_bytes_for};
 use crate::error::CoreError;
 use eleva_crypto::{
     ADDRESS_RAW_LEN, Address, Hash384, KeyPair, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN, PublicKey,
@@ -194,7 +194,9 @@ impl Transaction {
     }
 
     /// Performs all stateless validation checks in cheapest-first order (DoS mitigation):
-    /// version -> chain_id -> size bounds -> amount/fee/overflow -> pubkey-to-address binding -> ML-DSA-87 verify.
+    /// version -> chain_id -> size bounds -> amount/fee/overflow -> pubkey-to-address binding -> signature verify.
+    ///
+    /// The size bound depends on the signature algorithm (see [`max_tx_bytes_for`]).
     pub fn verify_stateless(
         &self,
         expected_chain_id: u64,
@@ -240,11 +242,12 @@ impl Transaction {
             .ok_or(CoreError::ArithmeticOverflow)?;
 
         let encoded = self.encode_canonical()?;
-        if encoded.len() > MAX_TX_BYTES {
+        let max_tx_bytes = max_tx_bytes_for(u.sig_alg);
+        if encoded.len() > max_tx_bytes {
             return Err(CoreError::SizeLimitExceeded {
                 field: "tx",
                 actual: encoded.len(),
-                max: MAX_TX_BYTES,
+                max: max_tx_bytes,
             });
         }
 
@@ -278,11 +281,12 @@ impl CanonicalCodec for Transaction {
         let sender_pubkey = dec.read_bytes("tx.sender_pubkey", expected_pk)?;
         let signature = dec.read_bytes("tx.signature", expected_sig)?;
         let consumed = start_rem.saturating_sub(dec.remaining());
-        if consumed > MAX_TX_BYTES {
+        let max_tx_bytes = max_tx_bytes_for(unsigned.sig_alg);
+        if consumed > max_tx_bytes {
             return Err(CoreError::SizeLimitExceeded {
                 field: "tx",
                 actual: consumed,
-                max: MAX_TX_BYTES,
+                max: max_tx_bytes,
             });
         }
         Ok(Self {
