@@ -28,6 +28,20 @@ use std::path::Path;
 /// Hard cap on validator count in wire decoding (anti-DoS bound).
 pub const MAX_VALIDATORS: usize = 128;
 
+/// Default maximum amount (ms) by which a proposed block's timestamp may lead the local clock.
+/// Proposals further in the future are prevoted nil: otherwise one proposer could push the
+/// chain's timestamp arbitrarily far ahead (block timestamps only have to be non-decreasing),
+/// freezing every later proposer's clock-based timestamps at that value.
+pub const DEFAULT_MAX_BLOCK_TIME_DRIFT_MS: u64 = 15_000;
+
+/// Current wall-clock time in Unix milliseconds (0 if the clock is before the epoch).
+fn local_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// Domain separation tag for canonical equivocation evidence digests.
 pub const TAG_EQUIVOCATION_EVIDENCE: &str = "EQUIVOCATION_EVIDENCE";
 
@@ -302,9 +316,12 @@ impl CanonicalCodec for Vote {
                 )));
             }
         };
-        let validator = Address::from_raw_bytes(dec.read_fixed::<ADDRESS_RAW_LEN>("vote.validator")?, false)?;
+        let validator =
+            Address::from_raw_bytes(dec.read_fixed::<ADDRESS_RAW_LEN>("vote.validator")?, false)?;
         let sig_alg = SignatureAlgorithm::from_u8(dec.read_u8("vote.sig_alg")?)?;
-        let max_sig = sig_alg.expected_signature_len().unwrap_or(ML_DSA_87_SIG_LEN);
+        let max_sig = sig_alg
+            .expected_signature_len()
+            .unwrap_or(ML_DSA_87_SIG_LEN);
         let signature = dec.read_bytes("vote.signature", max_sig)?;
         Ok(Self {
             chain_id,
@@ -697,7 +714,9 @@ impl CanonicalCodec for Proposal {
             false,
         )?;
         let sig_alg = SignatureAlgorithm::from_u8(dec.read_u8("proposal.sig_alg")?)?;
-        let max_sig = sig_alg.expected_signature_len().unwrap_or(ML_DSA_87_SIG_LEN);
+        let max_sig = sig_alg
+            .expected_signature_len()
+            .unwrap_or(ML_DSA_87_SIG_LEN);
         let signature = dec.read_bytes("proposal.signature", max_sig)?;
         Ok(Self {
             chain_id,
@@ -822,7 +841,9 @@ impl CanonicalCodec for ConsensusMessage {
         match dec.read_u8("consensus_msg.tag")? {
             0x01 => Ok(Self::Proposal(Box::new(Proposal::decode_from(dec)?))),
             0x02 => Ok(Self::Vote(Vote::decode_from(dec)?)),
-            0x03 => Ok(Self::FinalizedBlock(Box::new(FinalizedBlock::decode_from(dec)?))),
+            0x03 => Ok(Self::FinalizedBlock(Box::new(FinalizedBlock::decode_from(
+                dec,
+            )?))),
             other => Err(CoreError::Encoding(format!(
                 "unknown consensus message tag 0x{other:02x}"
             ))),
@@ -885,6 +906,7 @@ pub struct TendermintEngine<S: LedgerStore> {
     wal: Option<ConsensusWal>,
     wal_truncated_tail_bytes: u64,
     equivocations: Vec<EquivocationEvidence>,
+    max_block_time_drift_ms: u64,
 }
 
 #[allow(clippy::result_large_err)]
@@ -968,7 +990,12 @@ impl<S: LedgerStore> TendermintEngine<S> {
         }
 
         if meta.tip_height > 0 {
-            verify_stored_tip(&store, &validators, genesis_config.chain_id, meta.tip_height)?;
+            verify_stored_tip(
+                &store,
+                &validators,
+                genesis_config.chain_id,
+                meta.tip_height,
+            )?;
         }
 
         let next_height = meta
@@ -1001,6 +1028,7 @@ impl<S: LedgerStore> TendermintEngine<S> {
             wal,
             wal_truncated_tail_bytes,
             equivocations: Vec::new(),
+            max_block_time_drift_ms: DEFAULT_MAX_BLOCK_TIME_DRIFT_MS,
         };
         engine.restore_from_wal(wal_records)?;
         if let Some(wal) = engine.wal.as_mut() {
@@ -1176,6 +1204,17 @@ impl<S: LedgerStore> TendermintEngine<S> {
     /// Hash of the valid value this validator would re-propose, if any (`valid_value`).
     pub fn valid_value_hash(&self) -> Option<Hash384> {
         self.valid_value.as_ref().map(|(h, _)| *h)
+    }
+
+    /// Maximum amount (ms) a proposed block's timestamp may lead the local clock.
+    pub const fn max_block_time_drift_ms(&self) -> u64 {
+        self.max_block_time_drift_ms
+    }
+
+    /// Sets how far (ms) a proposed block's timestamp may lead the local clock before the
+    /// proposal is prevoted nil (default [`DEFAULT_MAX_BLOCK_TIME_DRIFT_MS`]).
+    pub fn set_max_block_time_drift_ms(&mut self, drift_ms: u64) {
+        self.max_block_time_drift_ms = drift_ms;
     }
 
     /// Bytes of a torn trailing WAL record truncated during start-up (`0` if the WAL was clean).
@@ -1449,10 +1488,20 @@ impl<S: LedgerStore> TendermintEngine<S> {
         }
         let block_hash = proposal.verify(&self.validators, self.config.chain_id)?;
 
-        // Validate candidate block deterministically against current persisted state.
+        // Validate candidate block deterministically against current persisted state, and
+        // reject blocks whose timestamp leads the local clock by more than the allowed drift.
         let tip = self.store.get_tip_block()?;
         let state = self.store.load_world_state()?;
-        let valid_state = validate_and_apply_block(&tip.header, &state, &proposal.block, &self.config);
+        let latest_allowed = local_unix_ms().saturating_add(self.max_block_time_drift_ms);
+        let valid_state = if proposal.block.header.timestamp_ms > latest_allowed {
+            Err(ConsensusError::InvalidBftMessage(format!(
+                "proposed block timestamp {} is more than {} ms ahead of the local clock",
+                proposal.block.header.timestamp_ms, self.max_block_time_drift_ms
+            )))
+        } else {
+            validate_and_apply_block(&tip.header, &state, &proposal.block, &self.config)
+                .map_err(ConsensusError::from)
+        };
 
         let mut result = BftStepResult::default();
         let prop_round = proposal.round;
@@ -1584,7 +1633,8 @@ impl<S: LedgerStore> TendermintEngine<S> {
 
         // Commit block + QC atomically to persistent `redb` storage (same write transaction).
         let qc_bytes = qc.encode_canonical()?;
-        self.store.commit_finalized_block(&block, &new_state, &qc_bytes)?;
+        self.store
+            .commit_finalized_block(&block, &new_state, &qc_bytes)?;
         let committed_height = block.header.height;
         let quorum_signatures = qc.precommits.len();
 
@@ -1631,15 +1681,18 @@ impl<S: LedgerStore> TendermintEngine<S> {
 
             // 2. Check >2/3 Prevotes for a block (polka) at current round -> lock & Precommit(block).
             if round == self.round
-                && let Some((target, _)) = self.find_vote_quorum(VoteType::Prevote, round, threshold)
+                && let Some((target, _)) =
+                    self.find_vote_quorum(VoteType::Prevote, round, threshold)
             {
                 match target {
                     Some(hash) => {
                         if let Some((block, _)) = self.blocks_by_hash.get(&hash).cloned() {
                             if self.step != BftStep::Precommit {
-                                let already_precommitted = self
-                                    .own_signed_votes
-                                    .contains_key(&(self.height, round, VoteType::Precommit));
+                                let already_precommitted = self.own_signed_votes.contains_key(&(
+                                    self.height,
+                                    round,
+                                    VoteType::Precommit,
+                                ));
                                 if already_precommitted {
                                     // We already signed a precommit in this round (e.g. nil before
                                     // a crash): do not lock on a value we did not precommit.
@@ -1841,7 +1894,8 @@ impl<S: LedgerStore> TendermintEngine<S> {
         self.blocks_by_hash.clear();
         self.prevotes.clear();
         self.precommits.clear();
-        self.own_signed_votes.retain(|(h, _, _), _| *h >= next_height);
+        self.own_signed_votes
+            .retain(|(h, _, _), _| *h >= next_height);
         self.own_proposals.retain(|(h, _), _| *h >= next_height);
         // Records below the committed height can never be needed again: prune them durably.
         if let Some(ref mut wal) = self.wal {

@@ -31,7 +31,9 @@ pub enum ConsensusError {
     #[error("unknown validator address: {0}")]
     UnknownValidator(Address),
 
-    #[error("unexpected proposer for height {height} round {round}: expected {expected}, got {actual}")]
+    #[error(
+        "unexpected proposer for height {height} round {round}: expected {expected}, got {actual}"
+    )]
     UnexpectedProposer {
         height: u64,
         round: u32,
