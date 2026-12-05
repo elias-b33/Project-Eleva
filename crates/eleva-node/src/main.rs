@@ -12,9 +12,10 @@ use eleva_crypto::{
 };
 use eleva_mempool::{Mempool, MempoolConfig};
 use eleva_network::{
-    Multiaddr, P2pConfig, P2pEvent, PeerId, SyncRequest, SyncResponse, build_blocks_response,
-    spawn_p2p_with_peers_counter,
+    Multiaddr, P2P_IDENTITY_FILENAME, P2pConfig, P2pEvent, PeerId, SyncRequest, SyncResponse,
+    build_blocks_response, load_or_create_identity, spawn_p2p_prioritized,
 };
+use eleva_node::gossip::{consensus_gossip_acceptance, ingest_gossip_transaction};
 use eleva_node::sync::{BlockSync, SYNC_STATUS_POLL_INTERVAL};
 use eleva_node::testnet::{
     DEFAULT_FAUCET_ALLOCATION_ELV, FAUCET_PASSWORD_ENV, TestnetGenesisFile, TestnetInitParams,
@@ -193,9 +194,14 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long, default_value = "/ip4/0.0.0.0/tcp/9000")]
         p2p_listen: String,
-        /// Repeatable libp2p bootnode multiaddr(s) to dial on startup.
+        /// Repeatable libp2p bootnode multiaddr(s) to dial on startup (bootnodes always get a
+        /// reserved connection slot).
         #[arg(long = "bootnode")]
         bootnodes: Vec<String>,
+        /// Repeatable libp2p PeerId that always gets a reserved connection slot (e.g. the other
+        /// validators; each node prints its persistent PeerId on start).
+        #[arg(long = "reserved-peer")]
+        reserved_peers: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:8545")]
         rpc_addr: SocketAddr,
         #[arg(long, default_value_t = 3000)]
@@ -544,6 +550,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             p2p_listen,
             bootnodes,
+            reserved_peers,
             rpc_addr,
             block_time_ms,
             faucet_drip_elv,
@@ -605,11 +612,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .into());
                 }
             };
+            let reserved_peers = reserved_peers
+                .iter()
+                .map(|p| {
+                    p.parse::<PeerId>()
+                        .map_err(|e| format!("invalid --reserved-peer '{p}': {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             run_testnet_validator(
                 keys,
                 data_dir,
                 listen_addr,
                 bootnodes,
+                reserved_peers,
                 rpc_addr,
                 block_time_ms,
                 faucet_drip_elv,
@@ -699,6 +714,7 @@ async fn run_testnet_validator(
     data_dir: PathBuf,
     listen_addr: Multiaddr,
     bootnodes: Vec<String>,
+    reserved_peers: Vec<PeerId>,
     rpc_addr: SocketAddr,
     block_time_ms: u64,
     faucet_drip_elv: String,
@@ -772,13 +788,20 @@ async fn run_testnet_validator(
         Some(tx_gossip_tx),
     )?;
 
-    let p2p_cfg = P2pConfig::new(
+    // Persistent transport identity (stable PeerId across restarts), application-level gossip
+    // validation (only verified messages are forwarded), reserved slots for bootnodes and
+    // configured peers, per-IP inbound limits, and separate consensus / transaction queues.
+    let mut p2p_cfg = P2pConfig::new(
         Network::Testnet.chain_id(),
         vec![listen_addr],
         boot_addrs,
     );
-    let (p2p, mut p2p_events) =
-        spawn_p2p_with_peers_counter(p2p_cfg, service.active_peers_handle())?;
+    p2p_cfg.identity = Some(load_or_create_identity(&data_dir.join(P2P_IDENTITY_FILENAME))?);
+    p2p_cfg.application_validation = true;
+    p2p_cfg.reserved_peers = reserved_peers;
+    let (p2p, p2p_streams) = spawn_p2p_prioritized(p2p_cfg, service.active_peers_handle())?;
+    let mut p2p_events = p2p_streams.priority;
+    let mut tx_events = p2p_streams.transactions;
 
     let st = service.status()?;
     println!("========================================================================");
@@ -796,6 +819,37 @@ async fn run_testnet_validator(
     println!("========================================================================\n");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // Transaction task: relays locally submitted (RPC) transactions and validates gossiped ones
+    // (cheap checks first, signature verification on the blocking pool) entirely off the
+    // consensus task, so transaction load cannot delay consensus message processing.
+    let tx_store = Arc::clone(&store);
+    let tx_mempool = Arc::clone(&mempool);
+    let tx_p2p = p2p.clone();
+    let mut tx_shutdown_rx = shutdown_rx.clone();
+    let tx_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(tx) = tx_gossip_rx.recv() => {
+                    if let Err(err) = tx_p2p.broadcast_tx(tx).await {
+                        warn!("failed to broadcast local RPC tx over libp2p: {err}");
+                    }
+                }
+                Some(ev) = tx_events.recv() => {
+                    if let P2pEvent::GossipTransaction { from, tx, message_id } = ev {
+                        let acceptance = ingest_gossip_transaction(&tx_store, &tx_mempool, tx).await;
+                        let _ = tx_p2p.report_tx_validation(message_id, from, acceptance);
+                    }
+                }
+                _ = tx_shutdown_rx.changed() => {
+                    if *tx_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                else => break,
+            }
+        }
+    });
 
     let bft_store = Arc::clone(&store);
     let bft_mempool = Arc::clone(&mempool);
@@ -818,11 +872,6 @@ async fn run_testnet_validator(
 
         loop {
             tokio::select! {
-                Some(tx) = tx_gossip_rx.recv() => {
-                    if let Err(err) = bft_p2p.broadcast_tx(tx).await {
-                        warn!("failed to broadcast local RPC tx over libp2p: {err}");
-                    }
-                }
                 Some(ev) = p2p_events.recv() => {
                     match ev {
                         P2pEvent::ListeningOn(addr) => {
@@ -841,14 +890,10 @@ async fn run_testnet_validator(
                                 let _ = bft_p2p.request_sync(p, req).await;
                             }
                         }
-                        P2pEvent::GossipTransaction { tx, .. } => {
-                            if let Ok(sender_acct) = bft_store.get_account(&tx.unsigned.sender)
-                                && let Ok(mut mp) = bft_mempool.write()
-                            {
-                                let _ = mp.submit(tx, sender_acct);
-                            }
+                        P2pEvent::GossipTransaction { .. } => {
+                            // Transaction gossip is delivered on the separate transaction queue.
                         }
-                        P2pEvent::GossipConsensus { from, message } => {
+                        P2pEvent::GossipConsensus { from, message, message_id } => {
                             // Consensus traffic from a height above ours proves we fell behind:
                             // probe the sender's status (rate-limited) to start catch-up sync.
                             let msg_height = match &message {
@@ -856,11 +901,19 @@ async fn run_testnet_validator(
                                 ConsensusMessage::Vote(v) => v.height,
                                 ConsensusMessage::FinalizedBlock(fb) => fb.block.header.height,
                             };
-                            let local_tip = engine.height().saturating_sub(1);
+                            let local_height = engine.height();
+                            let local_tip = local_height.saturating_sub(1);
                             if block_sync.should_probe_status(from, msg_height, local_tip, Instant::now()) {
                                 let _ = bft_p2p.request_sync(from, SyncRequest::GetStatus).await;
                             }
-                            match engine.on_message(message) {
+                            let step = engine.on_message(message);
+                            let acceptance = consensus_gossip_acceptance(
+                                msg_height,
+                                local_height,
+                                step.as_ref().map(|_| ()),
+                            );
+                            let _ = bft_p2p.report_validation(message_id, from, acceptance).await;
+                            match step {
                                 Ok(step_res) => {
                                     if let Some(ev) = step_res.equivocation {
                                         warn!(
@@ -1045,6 +1098,7 @@ async fn run_testnet_validator(
 
     serve_with_shutdown(rpc_addr, service, shutdown_signal).await?;
     let _ = bft_handle.await;
+    let _ = tx_handle.await;
     info!("elevad testnet stopped cleanly");
     Ok(())
 }

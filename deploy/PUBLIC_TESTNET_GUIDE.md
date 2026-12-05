@@ -144,6 +144,8 @@ Each validator then starts with `elevad testnet --genesis-file /keys/testnet-gen
 
 > **Multi-operator testnets:** to run validators on different machines, run `elevad testnet-init` once, give each operator only their own `validator-<i>.keystore.json` (and its password), and share `testnet-genesis.json` with everyone.
 
+> **P2P identity and connection limits:** each node keeps its libp2p transport key in `/data/p2p-identity.key` (mode `0600`), so its `PeerId` (printed at start-up) survives restarts. Every validator lists the other validators as `--bootnode`s; bootnodes (and any `--reserved-peer <PeerId>`) always get a reserved connection slot, at most 4 inbound connections are accepted per remote IP, and gossip is only relayed after the node has validated it (peers relaying invalid messages lose gossipsub score). Deleting a node's data volume also resets its `PeerId`.
+
 > **Legacy deterministic keys:** `elevad testnet --validator-index <i>` still exists for local experiments, but its keys are derivable from public source code. It refuses to start unless the P2P listener is a loopback address, or `--insecure-deterministic-keys-on-public-network` is passed. Never use it for a reachable testnet.
 
 ### 2.5 Build & Launch the 4-Node Tendermint BFT Testnet + Automatic HTTPS/WSS

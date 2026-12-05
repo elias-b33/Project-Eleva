@@ -129,7 +129,7 @@ async fn two_nodes_discover_and_gossip_ml_dsa_87_transaction() {
     let (from_peer, received_tx) = timeout(Duration::from_secs(10), async {
         loop {
             match rxs[1].recv().await {
-                Some(P2pEvent::GossipTransaction { from, tx }) => return (from, tx),
+                Some(P2pEvent::GossipTransaction { from, tx, .. }) => return (from, tx),
                 Some(_) => continue,
                 None => panic!("node B event stream closed unexpectedly"),
             }

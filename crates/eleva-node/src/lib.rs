@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod node;
+pub mod gossip;
 pub mod sync;
 pub mod testnet;
 

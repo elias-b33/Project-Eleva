@@ -1,15 +1,54 @@
 //! Composite `libp2p` [`NetworkBehaviour`] for Project Eleva nodes.
 
 use crate::error::NetworkError;
-use crate::protocol::{ElevaSyncCodec, MAX_GOSSIP_MESSAGE_BYTES, SYNC_PROTOCOL};
+use crate::protocol::{
+    ElevaSyncCodec, MAX_GOSSIP_MESSAGE_BYTES, SYNC_PROTOCOL, TOPIC_CONSENSUS, TOPIC_TXS,
+};
 use eleva_crypto::raw_sha384;
+use libp2p::StreamProtocol;
 use libp2p::gossipsub;
 use libp2p::identify;
 use libp2p::identity::Keypair;
 use libp2p::ping;
 use libp2p::request_response::{self, ProtocolSupport};
-use libp2p::StreamProtocol;
+use std::collections::HashMap;
 use std::time::Duration;
+
+/// Score penalty weight per (squared) invalid message delivered by a peer on an Eleva topic.
+/// Two rejected messages (`-20 * 2^2 = -80`) put a peer at the gossipsub graylist threshold, after
+/// which its gossip is ignored until the penalty decays.
+pub const INVALID_MESSAGE_PENALTY_WEIGHT: f64 = -20.0;
+
+/// Gossipsub peer-scoring parameters for Eleva's two topics.
+///
+/// Only *invalid* messages (those the node reports as `Reject`: malformed frames, bad
+/// signatures, wrong chain) are penalised. Mesh-delivery-rate penalties are disabled because an
+/// idle testnet legitimately carries little traffic, and IP-colocation penalties are disabled
+/// because the P2P service enforces its own per-IP inbound connection limit.
+pub fn eleva_peer_score_params() -> gossipsub::PeerScoreParams {
+    let topic = || gossipsub::TopicScoreParams {
+        topic_weight: 1.0,
+        time_in_mesh_weight: 0.01,
+        time_in_mesh_quantum: Duration::from_secs(1),
+        time_in_mesh_cap: 10.0,
+        first_message_deliveries_weight: 0.5,
+        first_message_deliveries_decay: 0.9,
+        first_message_deliveries_cap: 20.0,
+        mesh_message_deliveries_weight: 0.0,
+        mesh_failure_penalty_weight: 0.0,
+        invalid_message_deliveries_weight: INVALID_MESSAGE_PENALTY_WEIGHT,
+        invalid_message_deliveries_decay: 0.9,
+        ..Default::default()
+    };
+    let mut topics = HashMap::new();
+    topics.insert(gossipsub::IdentTopic::new(TOPIC_TXS).hash(), topic());
+    topics.insert(gossipsub::IdentTopic::new(TOPIC_CONSENSUS).hash(), topic());
+    gossipsub::PeerScoreParams {
+        topics,
+        ip_colocation_factor_weight: 0.0,
+        ..Default::default()
+    }
+}
 
 mod derive_behaviour {
     // Upstream `libp2p-swarm-derive 0.36.0` expands an `Infallible` arm inside its
@@ -47,20 +86,30 @@ impl ElevaBehaviour {
             gossipsub::MessageId::from(digest.as_bytes().to_vec())
         };
 
+        // `validate_messages`: received messages are only forwarded to other peers once the
+        // P2P service reports them `Accept`ed (after decoding and, with application validation,
+        // after the node verified them); `Reject`ed ones lower the sender's peer score.
         let gossipsub_config = gossipsub::ConfigBuilder::default()
             .heartbeat_initial_delay(Duration::from_millis(100))
             .heartbeat_interval(Duration::from_millis(250))
             .validation_mode(gossipsub::ValidationMode::Strict)
+            .validate_messages()
             .message_id_fn(message_id_fn)
             .max_transmit_size(MAX_GOSSIP_MESSAGE_BYTES)
             .build()
             .map_err(|e| NetworkError::Behaviour(format!("invalid gossipsub config: {e}")))?;
 
-        let gossipsub = gossipsub::Behaviour::new(
+        let mut gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
             gossipsub_config,
         )
         .map_err(|e| NetworkError::Behaviour(format!("gossipsub init failed: {e}")))?;
+        gossipsub
+            .with_peer_score(
+                eleva_peer_score_params(),
+                gossipsub::PeerScoreThresholds::default(),
+            )
+            .map_err(|e| NetworkError::Behaviour(format!("gossipsub peer scoring: {e}")))?;
 
         let sync = request_response::Behaviour::with_codec(
             ElevaSyncCodec,
@@ -70,11 +119,9 @@ impl ElevaBehaviour {
                 .with_max_concurrent_streams(32),
         );
 
-        let identify_config = identify::Config::new(
-            format!("/eleva/v1/chain/{chain_id:016x}"),
-            keypair.public(),
-        )
-        .with_agent_version(format!("eleva-network/{}", env!("CARGO_PKG_VERSION")));
+        let identify_config =
+            identify::Config::new(format!("/eleva/v1/chain/{chain_id:016x}"), keypair.public())
+                .with_agent_version(format!("eleva-network/{}", env!("CARGO_PKG_VERSION")));
         let identify = identify::Behaviour::new(identify_config);
 
         let ping = ping::Behaviour::new(ping::Config::new());

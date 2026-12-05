@@ -197,7 +197,22 @@ impl Transaction {
     /// version -> chain_id -> size bounds -> amount/fee/overflow -> pubkey-to-address binding -> signature verify.
     ///
     /// The size bound depends on the signature algorithm (see [`max_tx_bytes_for`]).
+    /// Equivalent to [`Self::precheck_stateless`] followed by [`Self::verify_signature`].
     pub fn verify_stateless(
+        &self,
+        expected_chain_id: u64,
+        min_tx_fee: u64,
+    ) -> Result<(), CoreError> {
+        self.precheck_stateless(expected_chain_id, min_tx_fee)?;
+        self.verify_signature()
+    }
+
+    /// All stateless checks except the public-key binding and signature verification: version,
+    /// chain id, memo/size bounds, zero addresses, amount, fee floor and amount+fee overflow.
+    ///
+    /// Cheap enough to run before any stateful check (nonce, balance), so that transactions that
+    /// would be rejected anyway never cost a post-quantum signature verification.
+    pub fn precheck_stateless(
         &self,
         expected_chain_id: u64,
         min_tx_fee: u64,
@@ -250,8 +265,14 @@ impl Transaction {
                 max: max_tx_bytes,
             });
         }
+        Ok(())
+    }
 
-        // Validate public key & verify it derives the claimed sender address BEFORE ML-DSA-87 verify.
+    /// Verifies that `sender_pubkey` derives the sender address and that `signature` is a valid
+    /// signature over the canonical signing bytes (the expensive part of stateless validation).
+    pub fn verify_signature(&self) -> Result<(), CoreError> {
+        let u = &self.unsigned;
+        // Validate public key & verify it derives the claimed sender address BEFORE signature verify.
         let pk = PublicKey::from_bytes(u.sig_alg, self.sender_pubkey.clone())?;
         if Address::from_public_key(&pk) != u.sender {
             return Err(CoreError::SenderAddressMismatch);

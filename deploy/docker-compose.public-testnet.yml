@@ -129,6 +129,15 @@ services:
       - /ip4/0.0.0.0/tcp/9000
       - --rpc-addr
       - 0.0.0.0:8545
+      # Every validator lists every other validator as a bootnode: bootnodes are redialed
+      # until connected and always get a reserved connection slot (connection floods from
+      # the public P2P port cannot crowd validators out).
+      - --bootnode
+      - /ip4/172.28.0.11/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.12/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.13/tcp/9000
     ports:
       # Public libp2p P2P listener so external testnet peers can connect & sync.
       # RPC port 8545 is intentionally NOT published; traffic enters only via Caddy.
@@ -166,6 +175,10 @@ services:
       - 0.0.0.0:8545
       - --bootnode
       - /ip4/172.28.0.10/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.12/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.13/tcp/9000
     volumes:
       - eleva-node-1-data:/data
       - eleva-keys:/keys:ro
@@ -201,6 +214,8 @@ services:
       - /ip4/172.28.0.10/tcp/9000
       - --bootnode
       - /ip4/172.28.0.11/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.13/tcp/9000
     volumes:
       - eleva-node-2-data:/data
       - eleva-keys:/keys:ro

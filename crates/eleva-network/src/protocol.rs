@@ -70,7 +70,8 @@ where
         let Some(fb) = load(height) else {
             break;
         };
-        let (Ok(block_bytes), Ok(qc_bytes)) = (fb.block.encode_canonical(), fb.qc.encode_canonical())
+        let (Ok(block_bytes), Ok(qc_bytes)) =
+            (fb.block.encode_canonical(), fb.qc.encode_canonical())
         else {
             break;
         };
