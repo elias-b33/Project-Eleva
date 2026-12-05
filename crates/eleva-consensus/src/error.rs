@@ -65,4 +65,14 @@ pub enum ConsensusError {
 
     #[error("consensus state could not be restored from the WAL: {0}")]
     WalRecovery(String),
+
+    #[error(
+        "no stored quorum certificate for finalized block at height {height}; the ledger was \
+         probably written by an older eleva version that kept QCs only in memory - stop the node, \
+         move the data directory aside and resync from peers"
+    )]
+    MissingFinalityProof { height: u64 },
+
+    #[error("stored chain tip failed BFT verification: {0}")]
+    InvalidStoredTip(String),
 }

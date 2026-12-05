@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use eleva_consensus::{
-    BftStep, FinalizedBlock, TendermintEngine, ValidatorInfo, ValidatorSet,
+    BftStep, TendermintEngine, ValidatorInfo, ValidatorSet, load_finalized_block,
 };
 use eleva_core::{
     DEFAULT_MIN_TX_FEE, GenesisAllocation, GenesisConfig, MAX_BLOCK_BYTES, MAX_BLOCK_TXS,
@@ -627,11 +627,10 @@ async fn run_testnet_validator(
                                     let mut blocks = Vec::new();
                                     for offset in 0..count {
                                         let h = from_height.saturating_add(offset as u64);
-                                        if let (Ok(Some(block)), Some(qc)) = (
-                                            bft_store.get_block_by_height(h),
-                                            engine.qc_for_height(h).cloned(),
-                                        ) {
-                                            blocks.push(FinalizedBlock { block, qc });
+                                        // Served from storage: each QC is persisted atomically
+                                        // with its block, so sync survives restarts.
+                                        if let Ok(Some(fb)) = load_finalized_block(&bft_store, h) {
+                                            blocks.push(fb);
                                         } else {
                                             break;
                                         }

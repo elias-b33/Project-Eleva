@@ -5,7 +5,10 @@
 //! and Request-Response catch-up block synchronization with independent QC verification
 //! against persistent `redb` ledger storage.
 
-use eleva_consensus::{ConsensusMessage, FinalizedBlock, TendermintEngine, ValidatorInfo, ValidatorSet};
+use eleva_consensus::{
+    ConsensusMessage, FinalizedBlock, TendermintEngine, ValidatorInfo, ValidatorSet,
+    load_finalized_block,
+};
 use eleva_core::{
     BASE_UNITS_PER_ELV, ChainConfig, DEFAULT_MIN_TX_FEE, GenesisAllocation, GenesisConfig,
     MAX_SUPPLY_ATOMIC, UnsignedTransaction, validate_and_apply_block,
@@ -325,8 +328,8 @@ async fn four_nodes_run_tendermint_bft_over_libp2p_and_fifth_node_syncs() {
     let node0_hash = node0_tip.hash().expect("node 0 tip hash");
     let node0_qc = engines[0]
         .qc_for_height(1)
-        .expect("node 0 must retain Block 1 QC")
-        .clone();
+        .expect("read stored QC")
+        .expect("node 0 must retain Block 1 QC");
     node0_qc
         .verify(&validators, chain_id)
         .expect("node 0 Block 1 ML-DSA-87 QC must verify");
@@ -340,6 +343,7 @@ async fn four_nodes_run_tendermint_bft_over_libp2p_and_fifth_node_syncs() {
             "validator {idx} state_root"
         );
         eng.qc_for_height(1)
+            .expect("read stored QC")
             .expect("validator must retain Block 1 QC")
             .verify(&validators, chain_id)
             .expect("validator QC must verify");
@@ -416,11 +420,11 @@ async fn four_nodes_run_tendermint_bft_over_libp2p_and_fifth_node_syncs() {
                                     .tip_height
                                     .min(from_height.saturating_add(u64::from(max_blocks)).saturating_sub(1));
                                 for h in from_height..=end {
-                                    if let (Some(block), Some(qc)) = (
-                                        engines[0].store().get_block_by_height(h).expect("get block"),
-                                        engines[0].qc_for_height(h).cloned(),
-                                    ) {
-                                        out.push(FinalizedBlock { block, qc });
+                                    // Served from storage: the QC is persisted with the block.
+                                    if let Some(fb) = load_finalized_block(engines[0].store(), h)
+                                        .expect("load finalized block")
+                                    {
+                                        out.push(fb);
                                     }
                                 }
                                 SyncResponse::Blocks(out)

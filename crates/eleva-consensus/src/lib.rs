@@ -9,7 +9,8 @@ pub mod wal;
 pub use bft::{
     BftStep, BftStepResult, ConsensusMessage, EquivocationEvidence, FinalizedBlock, MAX_VALIDATORS,
     Proposal, QuorumCertificate, TAG_EQUIVOCATION_EVIDENCE, TendermintEngine, ValidatorInfo,
-    ValidatorSet, Vote, VoteType, validator_set_from_pos_state, verify_and_slash_equivocation,
+    ValidatorSet, Vote, VoteType, load_finalized_block, load_stored_qc,
+    validator_set_from_pos_state, verify_and_slash_equivocation,
 };
 pub use error::ConsensusError;
 pub use single_node::SingleNodeEngine;

@@ -110,6 +110,17 @@ pub trait LedgerStore {
         min_tx_fee: u64,
     ) -> Result<(), StorageError>;
     fn commit_block(&self, block: &Block, new_state: &WorldState) -> Result<(), StorageError>;
+    /// Commits `block` and `new_state` exactly like [`LedgerStore::commit_block`] and stores the
+    /// opaque `finality_proof` (e.g. a canonical BFT quorum certificate) for the block's height
+    /// in the SAME atomic write transaction, so a committed block can never lack its proof.
+    fn commit_finalized_block(
+        &self,
+        block: &Block,
+        new_state: &WorldState,
+        finality_proof: &[u8],
+    ) -> Result<(), StorageError>;
+    /// Returns the finality proof stored with the block at `height`, if any.
+    fn get_finality_proof(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError>;
     fn verify_integrity(
         &self,
         expected_genesis_hash: Option<Hash384>,
@@ -171,6 +182,19 @@ impl<S: LedgerStore + ?Sized> LedgerStore for &S {
 
     fn commit_block(&self, block: &Block, new_state: &WorldState) -> Result<(), StorageError> {
         (**self).commit_block(block, new_state)
+    }
+
+    fn commit_finalized_block(
+        &self,
+        block: &Block,
+        new_state: &WorldState,
+        finality_proof: &[u8],
+    ) -> Result<(), StorageError> {
+        (**self).commit_finalized_block(block, new_state, finality_proof)
+    }
+
+    fn get_finality_proof(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        (**self).get_finality_proof(height)
     }
 
     fn verify_integrity(
@@ -236,6 +260,19 @@ impl<S: LedgerStore + ?Sized> LedgerStore for Arc<S> {
 
     fn commit_block(&self, block: &Block, new_state: &WorldState) -> Result<(), StorageError> {
         (**self).commit_block(block, new_state)
+    }
+
+    fn commit_finalized_block(
+        &self,
+        block: &Block,
+        new_state: &WorldState,
+        finality_proof: &[u8],
+    ) -> Result<(), StorageError> {
+        (**self).commit_finalized_block(block, new_state, finality_proof)
+    }
+
+    fn get_finality_proof(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        (**self).get_finality_proof(height)
     }
 
     fn verify_integrity(

@@ -229,6 +229,7 @@ impl BftCluster {
             if expected_height > 0 {
                 let qc = engine
                     .qc_for_height(expected_height)
+                    .expect("read stored QC")
                     .expect("QC persisted for finalized height");
                 assert_eq!(qc.height, expected_height);
                 assert_eq!(qc.block_hash, tip_hash);
@@ -450,8 +451,8 @@ fn offline_proposer_fault_tolerance_and_catchup_sync() {
         .expect("block 1 exists");
     let qc = cluster.engines[online[0]]
         .qc_for_height(1)
-        .expect("QC for height 1")
-        .clone();
+        .expect("read stored QC")
+        .expect("QC for height 1");
     assert_eq!(qc.round, 1);
     assert_eq!(qc.precommits.len(), 3);
     assert!(
@@ -642,7 +643,10 @@ fn byzantine_equivocation_detection_and_safety() {
     assert_eq!(committed_hash, hash_a);
 
     for &idx in &honest {
-        let qc = cluster.engines[idx].qc_for_height(1).expect("QC");
+        let qc = cluster.engines[idx]
+            .qc_for_height(1)
+            .expect("read stored QC")
+            .expect("QC");
         assert_eq!(qc.block_hash, hash_a);
         assert_eq!(qc.precommits.len(), 3);
         assert!(
@@ -775,7 +779,10 @@ fn network_partition_2_vs_2_preserves_safety_and_recovers_on_heal() {
     let healed_hash = cluster.verify_all_nodes_invariants(&all_nodes, 1);
     let r2_proposer = cluster.validators.proposer_for(1, 2).address;
     for &idx in &all_nodes {
-        let qc = cluster.engines[idx].qc_for_height(1).expect("QC");
+        let qc = cluster.engines[idx]
+            .qc_for_height(1)
+            .expect("read stored QC")
+            .expect("QC");
         assert_eq!(qc.round, 2);
         assert_eq!(qc.block_hash, healed_hash);
         assert!(qc.precommits.len() >= 3);

@@ -30,8 +30,30 @@ pub const ACCOUNT_TX_HISTORY: TableDefinition<&[u8], &[u8]> =
 /// Current world state account table mapping `address[34] -> ECBE canonical AccountState[16]`.
 pub const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
 
+/// Finality proof table mapping `block_height: u64 -> opaque finality proof bytes` (the canonical
+/// BFT quorum certificate of that block), written in the same write transaction as the block.
+pub const FINALITY_PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("finality_proofs");
+
 /// Key inside [`CHAIN_META`] storing the chain's authoritative metadata.
 pub const META_KEY: &str = "meta";
+
+/// Key inside [`CHAIN_META`] storing the on-disk schema version (`u32` little-endian).
+pub const SCHEMA_VERSION_KEY: &str = "schema_version";
+
+/// Current on-disk schema version written by this build.
+///
+/// - v1 (no [`SCHEMA_VERSION_KEY`]): blocks, indexes, accounts, chain metadata.
+/// - v2: adds [`FINALITY_PROOFS`]. A v1 database is still readable (it simply has no stored
+///   finality proofs) and is upgraded in place on its next write; databases with a version
+///   newer than this are refused with [`StorageError::UnsupportedSchemaVersion`].
+pub const STORAGE_SCHEMA_VERSION: u32 = 2;
+
+/// Upper bound for a single stored finality proof (a QC of 128 ML-DSA-87 precommits is ~600 KiB).
+pub const MAX_FINALITY_PROOF_BYTES: usize = 1 << 20;
+
+/// Number of most recent blocks whose header linkage (`prev_hash`, height, chain id, hash index,
+/// proposer signature) [`LedgerStore::verify_integrity`] re-checks on every open.
+pub const INTEGRITY_LINKAGE_WINDOW: u64 = 64;
 
 /// Fixed composite key byte length for [`ACCOUNT_TX_HISTORY`]: `34 + 8 + 4 = 46`.
 const ACCOUNT_TX_KEY_LEN: usize = ADDRESS_RAW_LEN + 8 + 4;
@@ -73,6 +95,39 @@ fn read_meta_from_txn(read_txn: &ReadTransaction) -> Result<ChainMetadata, Stora
         return Err(StorageError::NotInitialized);
     };
     Ok(ChainMetadata::decode_canonical(guard.value())?)
+}
+
+fn decode_schema_version(raw: &[u8]) -> Result<u32, StorageError> {
+    let bytes: [u8; 4] = raw.try_into().map_err(|_| {
+        StorageError::CorruptedIndex(format!(
+            "schema version entry has {} bytes, expected 4",
+            raw.len()
+        ))
+    })?;
+    let version = u32::from_le_bytes(bytes);
+    if version == 0 || version > STORAGE_SCHEMA_VERSION {
+        return Err(StorageError::UnsupportedSchemaVersion {
+            found: version,
+            supported: STORAGE_SCHEMA_VERSION,
+        });
+    }
+    Ok(version)
+}
+
+/// Reads the on-disk schema version: the stored value, `1` for an initialized legacy database
+/// without the key, or [`STORAGE_SCHEMA_VERSION`] for an empty database.
+fn read_schema_version_from_txn(read_txn: &ReadTransaction) -> Result<u32, StorageError> {
+    let Some(table) = open_table_opt(read_txn, CHAIN_META)? else {
+        return Ok(STORAGE_SCHEMA_VERSION);
+    };
+    if let Some(guard) = table.get_owned(SCHEMA_VERSION_KEY)? {
+        return decode_schema_version(guard.value());
+    }
+    if table.get_owned(META_KEY)?.is_some() {
+        Ok(1)
+    } else {
+        Ok(STORAGE_SCHEMA_VERSION)
+    }
 }
 
 fn read_block_by_height_from_txn(
@@ -140,7 +195,9 @@ impl RedbLedgerStore {
         let db = Database::builder()
             .set_check_integrity_on_open(true)
             .create(&path)?;
-        Ok(Self { db, path })
+        let store = Self { db, path };
+        store.schema_version()?;
+        Ok(store)
     }
 
     /// Opens an existing `redb` database at `path` without creating a new file.
@@ -149,7 +206,16 @@ impl RedbLedgerStore {
         let db = Database::builder()
             .set_check_integrity_on_open(true)
             .open(&path)?;
-        Ok(Self { db, path })
+        let store = Self { db, path };
+        store.schema_version()?;
+        Ok(store)
+    }
+
+    /// Returns the on-disk schema version (see [`STORAGE_SCHEMA_VERSION`]), failing with
+    /// [`StorageError::UnsupportedSchemaVersion`] for databases written by a newer build.
+    pub fn schema_version(&self) -> Result<u32, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        read_schema_version_from_txn(&read_txn)
     }
 
     /// Returns the filesystem path of the underlying `redb` database file.
@@ -386,9 +452,14 @@ impl LedgerStore for RedbLedgerStore {
             let mut hash_index_table = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
             let _tx_index_table = write_txn.open_table(TX_INDEX)?;
             let _account_tx_table = write_txn.open_table(ACCOUNT_TX_HISTORY)?;
+            let _finality_proofs_table = write_txn.open_table(FINALITY_PROOFS)?;
             let mut accounts_table = write_txn.open_table(ACCOUNTS)?;
 
             meta_table.insert(META_KEY, meta_bytes.as_slice())?;
+            meta_table.insert(
+                SCHEMA_VERSION_KEY,
+                STORAGE_SCHEMA_VERSION.to_le_bytes().as_slice(),
+            )?;
             blocks_table.insert(0u64, block_bytes.as_slice())?;
             hash_index_table.insert(genesis_hash.as_bytes().as_slice(), 0u64)?;
 
@@ -411,6 +482,50 @@ impl LedgerStore for RedbLedgerStore {
     }
 
     fn commit_block(&self, block: &Block, new_state: &WorldState) -> Result<(), StorageError> {
+        self.commit_block_with_proof(block, new_state, None)
+    }
+
+    fn commit_finalized_block(
+        &self,
+        block: &Block,
+        new_state: &WorldState,
+        finality_proof: &[u8],
+    ) -> Result<(), StorageError> {
+        self.commit_block_with_proof(block, new_state, Some(finality_proof))
+    }
+
+    fn get_finality_proof(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let Some(table) = open_table_opt(&read_txn, FINALITY_PROOFS)? else {
+            return Ok(None);
+        };
+        Ok(table.get_owned(height)?.map(|guard| guard.value().to_vec()))
+    }
+
+    fn verify_integrity(
+        &self,
+        expected_genesis_hash: Option<Hash384>,
+    ) -> Result<ChainMetadata, StorageError> {
+        self.verify_integrity_impl(expected_genesis_hash)
+    }
+}
+
+impl RedbLedgerStore {
+    /// Commits `block`/`new_state` and (optionally) its finality proof in ONE write transaction.
+    fn commit_block_with_proof(
+        &self,
+        block: &Block,
+        new_state: &WorldState,
+        finality_proof: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        if let Some(proof) = finality_proof
+            && (proof.is_empty() || proof.len() > MAX_FINALITY_PROOF_BYTES)
+        {
+            return Err(StorageError::FinalityProofTooLarge {
+                actual: proof.len(),
+                max: MAX_FINALITY_PROOF_BYTES,
+            });
+        }
         if block.header.tx_count as usize != block.transactions.len() {
             return Err(CoreError::TxCountMismatch {
                 header: block.header.tx_count,
@@ -586,16 +701,37 @@ impl LedgerStore for RedbLedgerStore {
             };
             let updated_meta_bytes = updated_meta.encode_canonical()?;
             meta_table.insert(META_KEY, updated_meta_bytes.as_slice())?;
+
+            // Upgrade legacy v1 databases in place: v2 only adds the finality proof table.
+            let stored_version = match meta_table.get(SCHEMA_VERSION_KEY)? {
+                Some(guard) => Some(decode_schema_version(guard.value())?),
+                None => None,
+            };
+            if stored_version != Some(STORAGE_SCHEMA_VERSION) {
+                meta_table.insert(
+                    SCHEMA_VERSION_KEY,
+                    STORAGE_SCHEMA_VERSION.to_le_bytes().as_slice(),
+                )?;
+            }
+
+            let mut proofs_table = write_txn.open_table(FINALITY_PROOFS)?;
+            if let Some(proof) = finality_proof {
+                proofs_table.insert(block.header.height, proof)?;
+            } else {
+                // Never leave a stale proof from a different block at this height.
+                proofs_table.remove(block.header.height)?;
+            }
         }
         write_txn.commit()?;
         Ok(())
     }
 
-    fn verify_integrity(
+    fn verify_integrity_impl(
         &self,
         expected_genesis_hash: Option<Hash384>,
     ) -> Result<ChainMetadata, StorageError> {
         let read_txn = self.db.begin_read()?;
+        read_schema_version_from_txn(&read_txn)?;
         let meta = read_meta_from_txn(&read_txn)?;
 
         // 1. Verify genesis block at height 0.
@@ -660,6 +796,7 @@ impl LedgerStore for RedbLedgerStore {
             )));
         }
         tip_block.header.verify_proposer_signature()?;
+        let tip_prev_hash = tip_block.header.prev_hash;
         let actual_tip_hash = tip_block.hash()?;
         if actual_tip_hash != meta.tip_hash {
             return Err(StorageError::CorruptedIndex(format!(
@@ -677,7 +814,47 @@ impl LedgerStore for RedbLedgerStore {
             }
         }
 
-        // 3. Reconstruct full WorldState from ACCOUNTS, verify state root and supply conservation.
+        // 3. Re-check header linkage over the most recent INTEGRITY_LINKAGE_WINDOW blocks:
+        //    every parent exists at its height, belongs to this chain, is correctly indexed, is
+        //    signed by its proposer, and hashes to its child's `prev_hash`.
+        let window_start = meta
+            .tip_height
+            .saturating_sub(INTEGRITY_LINKAGE_WINDOW)
+            .max(1);
+        let mut child_prev_hash = tip_prev_hash;
+        for child_height in (window_start..=meta.tip_height).rev() {
+            let parent_height = child_height - 1;
+            let parent = read_block_by_height_from_txn(&read_txn, parent_height)?.ok_or_else(|| {
+                StorageError::CorruptedIndex(format!("missing block at height {parent_height}"))
+            })?;
+            if parent.header.height != parent_height || parent.header.chain_id != meta.chain_id {
+                return Err(StorageError::CorruptedIndex(format!(
+                    "block header metadata mismatch at height {parent_height}"
+                )));
+            }
+            let parent_hash = parent.hash()?;
+            if parent_hash != child_prev_hash {
+                return Err(StorageError::CorruptedIndex(format!(
+                    "broken prev_hash linkage at height {child_height}: prev_hash {child_prev_hash}, \
+                     stored parent at height {parent_height} hashes to {parent_hash}"
+                )));
+            }
+            match hash_index_table.get_owned(parent_hash.as_bytes().as_slice())? {
+                Some(guard) if guard.value() == parent_height => {}
+                _ => {
+                    return Err(StorageError::CorruptedIndex(format!(
+                        "block missing or mismatched in block_hash_to_height index at height \
+                         {parent_height}"
+                    )));
+                }
+            }
+            if parent_height > 0 {
+                parent.header.verify_proposer_signature()?;
+            }
+            child_prev_hash = parent.header.prev_hash;
+        }
+
+        // 4. Reconstruct full WorldState from ACCOUNTS, verify state root and supply conservation.
         let world_state = read_world_state_from_txn(&read_txn, &meta)?;
         let computed_state_root = world_state.state_root();
         if computed_state_root != tip_block.header.state_root {

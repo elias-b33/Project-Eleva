@@ -733,6 +733,65 @@ impl CanonicalCodec for FinalizedBlock {
     }
 }
 
+/// Loads and decodes the quorum certificate stored with the block at `height`, if any.
+#[allow(clippy::result_large_err)]
+pub fn load_stored_qc<S: LedgerStore>(
+    store: &S,
+    height: u64,
+) -> Result<Option<QuorumCertificate>, ConsensusError> {
+    match store.get_finality_proof(height)? {
+        Some(bytes) => Ok(Some(QuorumCertificate::decode_canonical(&bytes)?)),
+        None => Ok(None),
+    }
+}
+
+/// Loads the finalized block at `height` together with its stored quorum certificate, for
+/// serving block sync from storage. Returns `Ok(None)` if the block or its QC is not stored.
+#[allow(clippy::result_large_err)]
+pub fn load_finalized_block<S: LedgerStore>(
+    store: &S,
+    height: u64,
+) -> Result<Option<FinalizedBlock>, ConsensusError> {
+    let Some(block) = store.get_block_by_height(height)? else {
+        return Ok(None);
+    };
+    let Some(qc) = load_stored_qc(store, height)? else {
+        return Ok(None);
+    };
+    Ok(Some(FinalizedBlock { block, qc }))
+}
+
+/// Boot-time BFT verification of the stored tip: its proposer must belong to `validators` and the
+/// quorum certificate stored with it must verify against `validators` for exactly this block.
+#[allow(clippy::result_large_err)]
+fn verify_stored_tip<S: LedgerStore>(
+    store: &S,
+    validators: &ValidatorSet,
+    chain_id: u64,
+    tip_height: u64,
+) -> Result<(), ConsensusError> {
+    let tip = store.get_tip_block()?;
+    if !validators.contains(&tip.header.proposer) {
+        return Err(ConsensusError::InvalidStoredTip(format!(
+            "tip block {tip_height} was proposed by {}, which is not in the validator set",
+            tip.header.proposer
+        )));
+    }
+    let qc = load_stored_qc(store, tip_height)?
+        .ok_or(ConsensusError::MissingFinalityProof { height: tip_height })?;
+    let tip_hash = tip.hash()?;
+    if qc.height != tip_height || qc.block_hash != tip_hash {
+        return Err(ConsensusError::InvalidStoredTip(format!(
+            "stored QC (height {}, block {}) does not certify tip block {tip_height} ({tip_hash})",
+            qc.height, qc.block_hash
+        )));
+    }
+    qc.verify(validators, chain_id).map_err(|e| {
+        ConsensusError::InvalidStoredTip(format!("stored QC for tip {tip_height} is invalid: {e}"))
+    })?;
+    Ok(())
+}
+
 /// Wire message exchanged over P2P Gossipsub `/eleva/v1/consensus`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConsensusMessage {
@@ -819,9 +878,6 @@ pub struct TendermintEngine<S: LedgerStore> {
     blocks_by_hash: HashMap<Hash384, (Block, WorldState)>,
     prevotes: HashMap<u32, BTreeMap<Address, Vote>>,
     precommits: HashMap<u32, BTreeMap<Address, Vote>>,
-
-    // Persisted QCs for finalized heights (for peer block sync)
-    qcs_by_height: HashMap<u64, QuorumCertificate>,
 
     // Anti-self-equivocation guard, optional crash-safe WAL & captured Byzantine evidence
     own_signed_votes: SignedVoteMap,
@@ -911,6 +967,10 @@ impl<S: LedgerStore> TendermintEngine<S> {
             });
         }
 
+        if meta.tip_height > 0 {
+            verify_stored_tip(&store, &validators, genesis_config.chain_id, meta.tip_height)?;
+        }
+
         let next_height = meta
             .tip_height
             .checked_add(1)
@@ -936,7 +996,6 @@ impl<S: LedgerStore> TendermintEngine<S> {
             blocks_by_hash: HashMap::new(),
             prevotes: HashMap::new(),
             precommits: HashMap::new(),
-            qcs_by_height: HashMap::new(),
             own_signed_votes: HashMap::new(),
             own_proposals: HashMap::new(),
             wal,
@@ -1095,8 +1154,8 @@ impl<S: LedgerStore> TendermintEngine<S> {
         &self.equivocations
     }
 
-    pub fn qc_for_height(&self, height: u64) -> Option<&QuorumCertificate> {
-        self.qcs_by_height.get(&height)
+    pub fn qc_for_height(&self, height: u64) -> Result<Option<QuorumCertificate>, ConsensusError> {
+        load_stored_qc(&self.store, height)
     }
 
     /// Round in which this validator is locked, if any (`locked_round`).
@@ -1302,6 +1361,23 @@ impl<S: LedgerStore> TendermintEngine<S> {
                 finalized.block.header.proposer,
             ));
         }
+        // 0. Cheap structural checks before any signature verification or state access.
+        if finalized.block.header.chain_id != self.config.chain_id
+            || finalized.qc.chain_id != self.config.chain_id
+        {
+            return Err(CoreError::ChainIdMismatch {
+                expected: self.config.chain_id,
+                actual: finalized.block.header.chain_id,
+            }
+            .into());
+        }
+        if finalized.block.header.height != self.height {
+            return Err(CoreError::InvalidBlockHeight {
+                expected: self.height,
+                actual: finalized.block.header.height,
+            }
+            .into());
+        }
         let block_hash = finalized.block.hash()?;
         if finalized.qc.height != finalized.block.header.height
             || finalized.qc.block_hash != block_hash
@@ -1309,6 +1385,14 @@ impl<S: LedgerStore> TendermintEngine<S> {
             return Err(ConsensusError::InvalidBftMessage(
                 "FinalizedBlock QC height/hash does not match block".into(),
             ));
+        }
+        let tip_meta = self.store.chain_meta()?;
+        if finalized.block.header.prev_hash != tip_meta.tip_hash {
+            return Err(CoreError::InvalidPrevHash {
+                expected: tip_meta.tip_hash,
+                actual: finalized.block.header.prev_hash,
+            }
+            .into());
         }
 
         // 1. Verify >2/3 ML-DSA-87 Quorum Certificate independently of P2P transport!
@@ -1322,12 +1406,13 @@ impl<S: LedgerStore> TendermintEngine<S> {
         let new_state =
             validate_and_apply_block(&tip.header, &current_state, &finalized.block, &self.config)?;
 
-        // 3. Commit atomically to `redb` and advance consensus height.
-        self.store.commit_block(&finalized.block, &new_state)?;
+        // 3. Commit block + QC atomically to `redb` and advance consensus height.
+        let qc_bytes = finalized.qc.encode_canonical()?;
+        self.store
+            .commit_finalized_block(&finalized.block, &new_state, &qc_bytes)?;
         let height = finalized.block.header.height;
         let round = finalized.qc.round;
         let quorum_signatures = finalized.qc.precommits.len();
-        self.qcs_by_height.insert(height, finalized.qc);
 
         let mut tx_ids = Vec::with_capacity(finalized.block.transactions.len());
         for tx in &finalized.block.transactions {
@@ -1497,11 +1582,11 @@ impl<S: LedgerStore> TendermintEngine<S> {
         };
         qc.verify(&self.validators, self.config.chain_id)?;
 
-        // Commit atomically to persistent `redb` storage.
-        self.store.commit_block(&block, &new_state)?;
+        // Commit block + QC atomically to persistent `redb` storage (same write transaction).
+        let qc_bytes = qc.encode_canonical()?;
+        self.store.commit_finalized_block(&block, &new_state, &qc_bytes)?;
         let committed_height = block.header.height;
         let quorum_signatures = qc.precommits.len();
-        self.qcs_by_height.insert(committed_height, qc.clone());
 
         let mut tx_ids = Vec::with_capacity(block.transactions.len());
         for tx in &block.transactions {
