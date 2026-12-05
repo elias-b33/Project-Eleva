@@ -129,7 +129,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run RustSec Advisory Audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install prebuilt cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit root workspace Cargo.lock (0 vulnerabilities required)
+        run: cargo audit --file Cargo.lock
+
+      - name: Audit Tauri desktop wallet Cargo.lock (0 vulnerabilities required)
+        run: cargo audit --file apps/wallet/src-tauri/Cargo.lock
