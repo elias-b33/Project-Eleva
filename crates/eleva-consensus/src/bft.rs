@@ -42,6 +42,20 @@ fn local_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Proposals and votes for rounds more than this many rounds beyond the local round are ignored
+/// (anti-DoS: a Byzantine validator could otherwise make the engine store and verify messages for
+/// up to `u32::MAX` rounds). Honest validators that are further ahead are caught up with through
+/// round timeouts, the `f + 1` skip-round rule on in-window votes, or `FinalizedBlock` gossip.
+pub const MAX_FUTURE_ROUNDS: u32 = 8;
+
+/// Messages and buffered proposals/votes for rounds more than this many rounds below the local
+/// round are dropped, except for the current locked and valid rounds (anti-DoS memory bound).
+pub const MAX_PAST_ROUNDS_RETAINED: u32 = 16;
+
+/// Maximum number of [`EquivocationEvidence`] entries kept in memory (oldest dropped first).
+/// At most one piece of evidence is recorded per `(validator, height, round, vote_type)`.
+pub const MAX_RETAINED_EQUIVOCATIONS: usize = 256;
+
 /// Domain separation tag for canonical equivocation evidence digests.
 pub const TAG_EQUIVOCATION_EVIDENCE: &str = "EQUIVOCATION_EVIDENCE";
 
@@ -368,21 +382,23 @@ impl QuorumCertificate {
             ));
         }
 
+        // 1. Cheap structural checks and quorum power (no signature verification yet), so an
+        //    invalid or sub-quorum certificate is rejected without any ML-DSA-87 verification.
         let mut seen = BTreeSet::new();
         let mut power: u64 = 0;
-
         for vote in &self.precommits {
             if vote.vote_type != VoteType::Precommit {
                 return Err(ConsensusError::InvalidBftMessage(
                     "QC contains non-Precommit vote".into(),
                 ));
             }
-            if vote.height != self.height
+            if vote.chain_id != expected_chain_id
+                || vote.height != self.height
                 || vote.round != self.round
                 || vote.block_hash != Some(self.block_hash)
             {
                 return Err(ConsensusError::InvalidBftMessage(
-                    "QC vote height/round/hash mismatch".into(),
+                    "QC vote chain/height/round/hash mismatch".into(),
                 ));
             }
             if !seen.insert(vote.validator) {
@@ -390,18 +406,24 @@ impl QuorumCertificate {
                     "QC contains duplicate validator signature".into(),
                 ));
             }
-            let info = vote.verify(validators, expected_chain_id)?;
+            let info = validators
+                .get(&vote.validator)
+                .ok_or(ConsensusError::UnknownValidator(vote.validator))?;
             power = power
                 .checked_add(info.voting_power)
                 .ok_or(CoreError::ArithmeticOverflow)?;
         }
-
         let required = validators.quorum_threshold();
         if power < required {
             return Err(ConsensusError::InsufficientQuorum {
                 actual: power,
                 required,
             });
+        }
+
+        // 2. Signature verification.
+        for vote in &self.precommits {
+            vote.verify(validators, expected_chain_id)?;
         }
         Ok(power)
     }
@@ -867,6 +889,21 @@ pub struct BftStepResult {
     pub equivocation: Option<EquivocationEvidence>,
 }
 
+/// Sizes of the engine's per-height message buffers (diagnostics, metrics and tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferedMessageCounts {
+    /// Buffered (validated) proposals, at most one per round.
+    pub proposals: usize,
+    /// Executed candidate blocks kept for voting/finalization.
+    pub blocks: usize,
+    /// Prevotes held across all rounds.
+    pub prevotes: usize,
+    /// Precommits held across all rounds.
+    pub precommits: usize,
+    /// Distinct rounds with at least one buffered vote.
+    pub vote_rounds: usize,
+}
+
 /// Event-driven Tendermint BFT Consensus Engine backed by an ACID [`LedgerStore`].
 ///
 /// Enforces:
@@ -907,6 +944,12 @@ pub struct TendermintEngine<S: LedgerStore> {
     wal_truncated_tail_bytes: u64,
     equivocations: Vec<EquivocationEvidence>,
     max_block_time_drift_ms: u64,
+
+    // Anti-DoS bookkeeping for the current height: rounds whose (authenticated) proposal failed
+    // validation, and `(validator, round, vote_type)` keys that already produced evidence.
+    rejected_proposal_rounds: BTreeSet<u32>,
+    equivocation_keys: BTreeSet<(Address, u32, VoteType)>,
+    round_prune_floor: u32,
 }
 
 #[allow(clippy::result_large_err)]
@@ -1029,6 +1072,9 @@ impl<S: LedgerStore> TendermintEngine<S> {
             wal_truncated_tail_bytes,
             equivocations: Vec::new(),
             max_block_time_drift_ms: DEFAULT_MAX_BLOCK_TIME_DRIFT_MS,
+            rejected_proposal_rounds: BTreeSet::new(),
+            equivocation_keys: BTreeSet::new(),
+            round_prune_floor: 0,
         };
         engine.restore_from_wal(wal_records)?;
         if let Some(wal) = engine.wal.as_mut() {
@@ -1206,6 +1252,24 @@ impl<S: LedgerStore> TendermintEngine<S> {
         self.valid_value.as_ref().map(|(h, _)| *h)
     }
 
+    /// Current sizes of the per-height proposal/block/vote buffers.
+    pub fn buffered_message_counts(&self) -> BufferedMessageCounts {
+        let rounds: BTreeSet<u32> = self
+            .prevotes
+            .iter()
+            .chain(self.precommits.iter())
+            .filter(|(_, m)| !m.is_empty())
+            .map(|(r, _)| *r)
+            .collect();
+        BufferedMessageCounts {
+            proposals: self.proposals.len(),
+            blocks: self.blocks_by_hash.len(),
+            prevotes: self.prevotes.values().map(BTreeMap::len).sum(),
+            precommits: self.precommits.values().map(BTreeMap::len).sum(),
+            vote_rounds: rounds.len(),
+        }
+    }
+
     /// Maximum amount (ms) a proposed block's timestamp may lead the local clock.
     pub const fn max_block_time_drift_ms(&self) -> u64 {
         self.max_block_time_drift_ms
@@ -1304,6 +1368,7 @@ impl<S: LedgerStore> TendermintEngine<S> {
         // Process our own proposal so we immediately emit our Prevote.
         let step_res = self.handle_proposal(proposal)?;
         outbound.extend(step_res.outbound);
+        self.prune_stale_rounds();
         Ok(outbound)
     }
 
@@ -1360,14 +1425,27 @@ impl<S: LedgerStore> TendermintEngine<S> {
                 self.maybe_prevote_buffered_proposal(cur_round, &mut res)?;
             }
         }
+        self.prune_stale_rounds();
         Ok(res.outbound)
     }
 
     /// Processes an inbound [`ConsensusMessage`] (Proposal, Vote, or FinalizedBlock).
+    ///
+    /// Cheap checks (height, round window, sender, duplicates) run before any signature
+    /// verification; messages outside the accepted round window are ignored (`Ok` with an empty
+    /// result) rather than buffered.
     pub fn on_message(&mut self, msg: ConsensusMessage) -> Result<BftStepResult, ConsensusError> {
         match msg {
-            ConsensusMessage::Proposal(prop) => self.handle_proposal(*prop),
-            ConsensusMessage::Vote(vote) => self.handle_vote(vote),
+            ConsensusMessage::Proposal(prop) => {
+                let res = self.handle_proposal(*prop);
+                self.prune_stale_rounds();
+                res
+            }
+            ConsensusMessage::Vote(vote) => {
+                let res = self.handle_vote(vote);
+                self.prune_stale_rounds();
+                res
+            }
             ConsensusMessage::FinalizedBlock(fb) => {
                 // Idempotently ignore gossiped FinalizedBlock announcements for heights we
                 // already committed with the exact same block hash.
@@ -1473,12 +1551,15 @@ impl<S: LedgerStore> TendermintEngine<S> {
     }
 
     fn handle_proposal(&mut self, proposal: Proposal) -> Result<BftStepResult, ConsensusError> {
-        if proposal.height != self.height {
+        if proposal.height != self.height || !self.round_in_window(proposal.round) {
             return Ok(BftStepResult::default());
         }
-        if let Some(existing) = self.proposals.get(&proposal.round)
-            && *existing == proposal
-        {
+        if let Some(existing) = self.proposals.get(&proposal.round) {
+            if *existing != proposal {
+                // At most one proposal per (height, round) (and so per proposer): the first
+                // valid one wins; later ones are ignored without verifying or executing them.
+                return Ok(BftStepResult::default());
+            }
             // Identical re-delivery (or our own re-broadcast): already verified and validated.
             let mut result = BftStepResult::default();
             let prop_round = proposal.round;
@@ -1486,6 +1567,12 @@ impl<S: LedgerStore> TendermintEngine<S> {
             self.check_quorums(prop_round, &mut result)?;
             return Ok(result);
         }
+        if self.rejected_proposal_rounds.contains(&proposal.round) {
+            // An authenticated proposal for this round already failed validation.
+            return Ok(BftStepResult::default());
+        }
+        // `Proposal::verify` performs its cheap checks (chain id, height, expected proposer,
+        // valid_round, algorithm) before the header and proposal signature verifications.
         let block_hash = proposal.verify(&self.validators, self.config.chain_id)?;
 
         // Validate candidate block deterministically against current persisted state, and
@@ -1511,12 +1598,16 @@ impl<S: LedgerStore> TendermintEngine<S> {
                 .insert(block_hash, (proposal.block.clone(), new_state));
             self.proposals.insert(prop_round, proposal);
             self.maybe_prevote_buffered_proposal(prop_round, &mut result)?;
-        } else if prop_round == self.round && self.step == BftStep::Propose {
-            // Invalid candidate block -> Prevote(nil).
-            self.step = BftStep::Prevote;
-            result
-                .outbound
-                .extend(self.cast_vote(VoteType::Prevote, None)?);
+        } else {
+            // Remember the round so further proposals for it are not re-executed.
+            self.rejected_proposal_rounds.insert(prop_round);
+            if prop_round == self.round && self.step == BftStep::Propose {
+                // Invalid candidate block -> Prevote(nil).
+                self.step = BftStep::Prevote;
+                result
+                    .outbound
+                    .extend(self.cast_vote(VoteType::Prevote, None)?);
+            }
         }
 
         // Re-check if waiting precommits/prevotes can now finalize with this block body available.
@@ -1564,34 +1655,60 @@ impl<S: LedgerStore> TendermintEngine<S> {
     }
 
     fn handle_vote(&mut self, vote: Vote) -> Result<BftStepResult, ConsensusError> {
-        if vote.height != self.height {
+        if vote.height != self.height || !self.round_in_window(vote.round) {
             return Ok(BftStepResult::default());
         }
-        vote.verify(&self.validators, self.config.chain_id)?;
+        if vote.chain_id != self.config.chain_id {
+            return Err(CoreError::ChainIdMismatch {
+                expected: self.config.chain_id,
+                actual: vote.chain_id,
+            }
+            .into());
+        }
+        if !self.validators.contains(&vote.validator) {
+            return Err(ConsensusError::UnknownValidator(vote.validator));
+        }
 
         let mut result = BftStepResult::default();
         let v_round = vote.round;
         let v_addr = vote.validator;
+        let v_type = vote.vote_type;
 
-        let map = match vote.vote_type {
-            VoteType::Prevote => self.prevotes.entry(v_round).or_default(),
-            VoteType::Precommit => self.precommits.entry(v_round).or_default(),
-        };
-
-        if let Some(existing) = map.get(&v_addr) {
-            if existing.block_hash != vote.block_hash {
-                // Byzantine double-vote detected! Record verifiable EquivocationEvidence.
-                let evidence = EquivocationEvidence {
-                    vote_a: existing.clone(),
-                    vote_b: vote,
-                };
-                evidence.verify(&self.validators, self.config.chain_id)?;
-                self.equivocations.push(evidence.clone());
-                result.equivocation = Some(evidence);
+        let existing = match v_type {
+            VoteType::Prevote => self.prevotes.get(&v_round),
+            VoteType::Precommit => self.precommits.get(&v_round),
+        }
+        .and_then(|m| m.get(&v_addr));
+        if let Some(existing) = existing {
+            // Duplicates and re-signed votes for the same target need no verification; a
+            // conflicting vote is verified and recorded as evidence at most once per
+            // (validator, height, round, vote_type).
+            if existing.block_hash == vote.block_hash
+                || self.equivocation_keys.contains(&(v_addr, v_round, v_type))
+            {
+                return Ok(result);
             }
+            vote.verify(&self.validators, self.config.chain_id)?;
+            // Byzantine double-vote detected! Record verifiable EquivocationEvidence (the
+            // stored vote was verified when it was first accepted).
+            let evidence = EquivocationEvidence {
+                vote_a: existing.clone(),
+                vote_b: vote,
+            };
+            self.equivocation_keys.insert((v_addr, v_round, v_type));
+            if self.equivocations.len() >= MAX_RETAINED_EQUIVOCATIONS {
+                self.equivocations.remove(0);
+            }
+            self.equivocations.push(evidence.clone());
+            result.equivocation = Some(evidence);
             return Ok(result);
         }
 
+        vote.verify(&self.validators, self.config.chain_id)?;
+        let map = match v_type {
+            VoteType::Prevote => self.prevotes.entry(v_round).or_default(),
+            VoteType::Precommit => self.precommits.entry(v_round).or_default(),
+        };
         map.insert(v_addr, vote);
 
         // If votes for a higher round reach >1/3 (f+1), fast-forward round (Tendermint skip-round rule).
@@ -1882,6 +1999,47 @@ impl<S: LedgerStore> TendermintEngine<S> {
             .map(|(target, (_, votes))| (target, votes))
     }
 
+    /// Whether messages for `round` (at the current height) are accepted: not more than
+    /// [`MAX_FUTURE_ROUNDS`] ahead of the local round, and not more than
+    /// [`MAX_PAST_ROUNDS_RETAINED`] behind it unless it is the locked or valid round.
+    fn round_in_window(&self, round: u32) -> bool {
+        if round > self.round.saturating_add(MAX_FUTURE_ROUNDS) {
+            return false;
+        }
+        round >= self.round.saturating_sub(MAX_PAST_ROUNDS_RETAINED)
+            || self.locked_round == Some(round)
+            || self.valid_round == Some(round)
+    }
+
+    /// Drops buffered proposals, blocks and votes for rounds that fell out of the accepted
+    /// window (keeping the locked/valid rounds and the locked/valid blocks).
+    fn prune_stale_rounds(&mut self) {
+        let floor = self.round.saturating_sub(MAX_PAST_ROUNDS_RETAINED);
+        if floor <= self.round_prune_floor {
+            return;
+        }
+        self.round_prune_floor = floor;
+        let keep = |r: u32, locked: Option<u32>, valid: Option<u32>| {
+            r >= floor || locked == Some(r) || valid == Some(r)
+        };
+        let (locked, valid) = (self.locked_round, self.valid_round);
+        self.proposals.retain(|r, _| keep(*r, locked, valid));
+        self.prevotes.retain(|r, _| keep(*r, locked, valid));
+        self.precommits.retain(|r, _| keep(*r, locked, valid));
+        self.rejected_proposal_rounds
+            .retain(|r| keep(*r, locked, valid));
+        self.equivocation_keys
+            .retain(|(_, r, _)| keep(*r, locked, valid));
+        let mut needed: BTreeSet<Hash384> = self
+            .proposals
+            .values()
+            .filter_map(|p| p.block.hash().ok())
+            .collect();
+        needed.extend(self.locked_value);
+        needed.extend(self.valid_value.as_ref().map(|(h, _)| *h));
+        self.blocks_by_hash.retain(|h, _| needed.contains(h));
+    }
+
     fn advance_height(&mut self, next_height: u64) -> Result<(), ConsensusError> {
         self.height = next_height;
         self.round = 0;
@@ -1894,6 +2052,9 @@ impl<S: LedgerStore> TendermintEngine<S> {
         self.blocks_by_hash.clear();
         self.prevotes.clear();
         self.precommits.clear();
+        self.rejected_proposal_rounds.clear();
+        self.equivocation_keys.clear();
+        self.round_prune_floor = 0;
         self.own_signed_votes
             .retain(|(h, _, _), _| *h >= next_height);
         self.own_proposals.retain(|(h, _), _| *h >= next_height);

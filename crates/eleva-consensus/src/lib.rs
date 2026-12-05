@@ -7,10 +7,11 @@ pub mod types;
 pub mod wal;
 
 pub use bft::{
-    BftStep, BftStepResult, ConsensusMessage, DEFAULT_MAX_BLOCK_TIME_DRIFT_MS,
-    EquivocationEvidence, FinalizedBlock, MAX_VALIDATORS, Proposal, QuorumCertificate,
-    TAG_EQUIVOCATION_EVIDENCE, TendermintEngine, ValidatorInfo, ValidatorSet, Vote, VoteType,
-    load_finalized_block, load_stored_qc, validator_set_from_pos_state,
+    BftStep, BftStepResult, BufferedMessageCounts, ConsensusMessage,
+    DEFAULT_MAX_BLOCK_TIME_DRIFT_MS, EquivocationEvidence, FinalizedBlock, MAX_FUTURE_ROUNDS,
+    MAX_PAST_ROUNDS_RETAINED, MAX_RETAINED_EQUIVOCATIONS, MAX_VALIDATORS, Proposal,
+    QuorumCertificate, TAG_EQUIVOCATION_EVIDENCE, TendermintEngine, ValidatorInfo, ValidatorSet,
+    Vote, VoteType, load_finalized_block, load_stored_qc, validator_set_from_pos_state,
     verify_and_slash_equivocation,
 };
 pub use error::ConsensusError;
