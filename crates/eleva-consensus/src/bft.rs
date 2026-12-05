@@ -203,6 +203,15 @@ impl VoteType {
     }
 }
 
+/// Message-type tag prefixed to the bytes a validator signs for a [`Proposal`].
+///
+/// Proposals and votes share the `ELEVA-VOTE-v1` signing context; the explicit tag guarantees a
+/// signature over one message type can never verify as the other, independent of their layouts.
+pub const SIGNED_MSG_TAG_PROPOSAL: &[u8; 15] = b"ELEVA/proposal\0";
+/// Message-type tag prefixed to the bytes a validator signs for a [`Vote`] (see
+/// [`SIGNED_MSG_TAG_PROPOSAL`]); the prevote/precommit distinction is the vote's `vote_type`.
+pub const SIGNED_MSG_TAG_VOTE: &[u8; 15] = b"ELEVA/vote\0\0\0\0\0";
+
 /// ML-DSA-87 signed Tendermint BFT vote (`Prevote` or `Precommit`, for a block hash or `nil`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vote {
@@ -218,7 +227,16 @@ pub struct Vote {
 
 #[allow(clippy::result_large_err)]
 impl Vote {
-    /// Canonical ECBE unsigned vote signing bytes.
+    /// Exact message the validator signs: [`SIGNED_MSG_TAG_VOTE`] followed by
+    /// [`Self::signing_bytes`] (signed under `ELEVA-VOTE-v1:<chain_id_le>`).
+    pub fn signature_payload(&self) -> Vec<u8> {
+        let mut payload = SIGNED_MSG_TAG_VOTE.to_vec();
+        payload.extend_from_slice(&self.signing_bytes());
+        payload
+    }
+
+    /// Canonical ECBE unsigned vote fields (also the wire prefix of an encoded vote). Signatures
+    /// cover [`Self::signature_payload`], which adds the message-type tag.
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut enc = Encoder::with_capacity(112);
         enc.write_u8(PROTOCOL_VERSION_V1);
@@ -260,7 +278,7 @@ impl Vote {
             sig_alg: keypair.algorithm(),
             signature: Vec::new(),
         };
-        let payload = vote.signing_bytes();
+        let payload = vote.signature_payload();
         let ctx = vote_signing_context(chain_id);
         let sig = keypair.sign(&payload, &ctx)?;
         vote.signature = sig.as_bytes().to_vec();
@@ -289,7 +307,7 @@ impl Vote {
             ));
         }
         let sig = Signature::from_bytes(self.sig_alg, self.signature.clone())?;
-        let payload = self.signing_bytes();
+        let payload = self.signature_payload();
         let ctx = vote_signing_context(self.chain_id);
         info.pubkey.verify(&payload, &sig, &ctx)?;
         Ok(info)
@@ -589,6 +607,16 @@ pub struct Proposal {
 
 #[allow(clippy::result_large_err)]
 impl Proposal {
+    /// Exact message the proposer signs: [`SIGNED_MSG_TAG_PROPOSAL`] followed by
+    /// [`Self::signing_bytes`] (signed under `ELEVA-VOTE-v1:<chain_id_le>`).
+    pub fn signature_payload(&self) -> Result<Vec<u8>, CoreError> {
+        let mut payload = SIGNED_MSG_TAG_PROPOSAL.to_vec();
+        payload.extend_from_slice(&self.signing_bytes()?);
+        Ok(payload)
+    }
+
+    /// Canonical unsigned proposal fields (committing to the block hash). Signatures cover
+    /// [`Self::signature_payload`], which adds the message-type tag.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, CoreError> {
         let block_hash = self.block.hash()?;
         let mut enc = Encoder::with_capacity(128);
@@ -628,7 +656,7 @@ impl Proposal {
             sig_alg: proposer_kp.algorithm(),
             signature: Vec::new(),
         };
-        let payload = prop.signing_bytes()?;
+        let payload = prop.signature_payload()?;
         let ctx = vote_signing_context(chain_id);
         let sig = proposer_kp.sign(&payload, &ctx)?;
         prop.signature = sig.as_bytes().to_vec();
@@ -683,7 +711,7 @@ impl Proposal {
         }
         self.block.header.verify_proposer_signature()?;
         let sig = Signature::from_bytes(self.sig_alg, self.signature.clone())?;
-        let payload = self.signing_bytes()?;
+        let payload = self.signature_payload()?;
         let ctx = vote_signing_context(self.chain_id);
         expected_proposer.pubkey.verify(&payload, &sig, &ctx)?;
         Ok(self.block.hash()?)
