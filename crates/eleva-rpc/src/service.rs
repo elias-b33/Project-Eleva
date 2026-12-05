@@ -16,7 +16,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// Default maximum write RPC requests permitted per 60-second sliding window.
 pub const DEFAULT_MAX_WRITE_REQUESTS_PER_MIN: u32 = 120;
@@ -77,13 +77,19 @@ struct FaucetRuntime {
     last_drip_by_addr: HashMap<Address, Instant>,
 }
 
+enum RpcBackend {
+    SingleNode(Mutex<SingleNodeEngine<RedbLedgerStore>>),
+    BftShared { store: Arc<RedbLedgerStore> },
+}
+
 struct RpcServiceInner {
     config: RpcConfig,
-    engine: Mutex<SingleNodeEngine<RedbLedgerStore>>,
-    mempool: RwLock<Mempool>,
+    backend: RpcBackend,
+    mempool: Arc<RwLock<Mempool>>,
     faucet: Option<Mutex<FaucetRuntime>>,
     faucet_address: Option<Address>,
     events: broadcast::Sender<ChainEvent>,
+    tx_broadcast: Option<mpsc::UnboundedSender<Transaction>>,
     active_peers: Arc<AtomicUsize>,
     started_at: Instant,
     rate_limiter: Mutex<VecDeque<Instant>>,
@@ -154,16 +160,97 @@ impl RpcService {
         Ok(Self {
             inner: Arc::new(RpcServiceInner {
                 config,
-                engine: Mutex::new(engine),
-                mempool: RwLock::new(mempool),
+                backend: RpcBackend::SingleNode(Mutex::new(engine)),
+                mempool: Arc::new(RwLock::new(mempool)),
                 faucet: faucet_runtime,
                 faucet_address,
                 events,
+                tx_broadcast: None,
                 active_peers: Arc::new(AtomicUsize::new(0)),
                 started_at: Instant::now(),
                 rate_limiter: Mutex::new(VecDeque::new()),
             }),
         })
+    }
+
+    /// Constructs a new [`RpcService`] backed by a shared ACID [`RedbLedgerStore`] and
+    /// [`Mempool`] driven by an external multi-node Tendermint BFT + `libp2p` loop.
+    pub fn new_bft(
+        store: Arc<RedbLedgerStore>,
+        mempool: Arc<RwLock<Mempool>>,
+        config: RpcConfig,
+        faucet: Option<FaucetConfig>,
+        tx_broadcast: Option<mpsc::UnboundedSender<Transaction>>,
+    ) -> Result<Self, RpcError> {
+        let meta = store.chain_meta()?;
+        if meta.chain_id != config.network.chain_id() {
+            return Err(RpcError::BadRequest(format!(
+                "store chain_id 0x{:016x} does not match configured network {:?} (0x{:016x})",
+                meta.chain_id,
+                config.network,
+                config.network.chain_id()
+            )));
+        }
+
+        let (faucet_runtime, faucet_address) = match faucet {
+            Some(faucet_cfg) => {
+                if config.network == Network::MainnetReserved {
+                    return Err(RpcError::FaucetDisabled(
+                        "faucet cannot be enabled on MainnetReserved".into(),
+                    ));
+                }
+                if faucet_cfg.drip_amount == 0 {
+                    return Err(RpcError::BadRequest(
+                        "faucet drip_amount must be greater than zero".into(),
+                    ));
+                }
+                let addr = Address::from_public_key(faucet_cfg.keypair.public_key());
+                (
+                    Some(Mutex::new(FaucetRuntime {
+                        config: faucet_cfg,
+                        address: addr,
+                        last_drip_by_addr: HashMap::new(),
+                    })),
+                    Some(addr),
+                )
+            }
+            None => (None, None),
+        };
+
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+
+        Ok(Self {
+            inner: Arc::new(RpcServiceInner {
+                config,
+                backend: RpcBackend::BftShared { store },
+                mempool,
+                faucet: faucet_runtime,
+                faucet_address,
+                events,
+                tx_broadcast,
+                active_peers: Arc::new(AtomicUsize::new(0)),
+                started_at: Instant::now(),
+                rate_limiter: Mutex::new(VecDeque::new()),
+            }),
+        })
+    }
+
+    /// Broadcasts a [`ChainEvent::NewBlock`] notification to WebSocket subscribers when an
+    /// external BFT consensus engine finalizes a block.
+    pub fn notify_new_block(&self, block: &Block) -> Result<(), RpcError> {
+        let mode = match self.inner.backend {
+            RpcBackend::SingleNode(_) => ConsensusMode::SingleNodeDev,
+            RpcBackend::BftShared { .. } => ConsensusMode::TendermintBft,
+        };
+        let summary = block_to_summary(block, self.inner.config.network, mode)?;
+        let _ = self.inner.events.send(ChainEvent::NewBlock {
+            height: summary.height,
+            hash: summary.hash,
+            tx_count: summary.tx_count,
+            timestamp_ms: summary.timestamp_ms,
+            finality_status: summary.finality_status,
+        });
+        Ok(())
     }
 
     pub fn network(&self) -> Network {
@@ -199,73 +286,83 @@ impl RpcService {
 
     /// Liveness and tip height snapshot for `GET /health`.
     pub fn health(&self) -> Result<HealthDto, RpcError> {
-        let engine = self.lock_engine()?;
-        let meta = engine.chain_meta()?;
-        Ok(HealthDto {
-            status: "ok".to_string(),
-            network: self.inner.config.network,
-            chain_id_hex: format!("0x{:016x}", meta.chain_id),
-            tip_height: meta.tip_height,
-            uptime_secs: self.inner.started_at.elapsed().as_secs(),
+        self.with_store(|store, _| {
+            let meta = store.chain_meta()?;
+            Ok(HealthDto {
+                status: "ok".to_string(),
+                network: self.inner.config.network,
+                chain_id_hex: format!("0x{:016x}", meta.chain_id),
+                tip_height: meta.tip_height,
+                uptime_secs: self.inner.started_at.elapsed().as_secs(),
+            })
         })
     }
 
     /// Full chain, supply, mempool, and real throughput snapshot for `GET /api/v1/status`.
     pub fn status(&self) -> Result<NetworkStatusDto, RpcError> {
-        let engine = self.lock_engine()?;
-        let meta = engine.chain_meta()?;
-        let tip = engine.tip_block()?;
-        let state = engine.world_state()?;
-        let circulating_supply_atomic = state.total_circulating_supply()?;
-        let mode = engine.mode();
+        let (meta, tip, circulating_supply_atomic, mode, avg_block_time_ms, recent_tps, mempool_tx_count, mempool_bytes) =
+            self.with_store(|store, mode| {
+                let meta = store.chain_meta()?;
+                let tip = store.get_tip_block()?;
+                let state = store.load_world_state()?;
+                let circulating_supply_atomic = state.total_circulating_supply()?;
 
-        // Compute real avg_block_time_ms & recent_tps ONLY from actual committed block headers.
-        let (avg_block_time_ms, recent_tps) = if meta.tip_height < 2 {
-            (None, 0.0)
-        } else {
-            let first_height = meta
-                .tip_height
-                .saturating_sub(THROUGHPUT_WINDOW_BLOCKS - 1)
-                .max(1);
-            let first_block = engine
-                .store()
-                .get_block_by_height(first_height)?
-                .ok_or_else(|| {
-                    RpcError::Internal(format!(
-                        "missing committed block at height {first_height}"
-                    ))
-                })?;
+                // Compute real avg_block_time_ms & recent_tps ONLY from actual committed block headers.
+                let (avg_block_time_ms, recent_tps) = if meta.tip_height < 2 {
+                    (None, 0.0)
+                } else {
+                    let first_height = meta
+                        .tip_height
+                        .saturating_sub(THROUGHPUT_WINDOW_BLOCKS - 1)
+                        .max(1);
+                    let first_block = store
+                        .get_block_by_height(first_height)?
+                        .ok_or_else(|| {
+                            RpcError::Internal(format!(
+                                "missing committed block at height {first_height}"
+                            ))
+                        })?;
 
-            let intervals = meta.tip_height - first_height;
-            let elapsed_ms = tip
-                .header
-                .timestamp_ms
-                .saturating_sub(first_block.header.timestamp_ms);
+                    let intervals = meta.tip_height - first_height;
+                    let elapsed_ms = tip
+                        .header
+                        .timestamp_ms
+                        .saturating_sub(first_block.header.timestamp_ms);
 
-            let mut window_txs: u64 = 0;
-            for h in (first_height + 1)..=meta.tip_height {
-                if h == meta.tip_height {
-                    window_txs = window_txs.saturating_add(u64::from(tip.header.tx_count));
-                } else if let Some(b) = engine.store().get_block_by_height(h)? {
-                    window_txs = window_txs.saturating_add(u64::from(b.header.tx_count));
-                }
-            }
+                    let mut window_txs: u64 = 0;
+                    for h in (first_height + 1)..=meta.tip_height {
+                        if h == meta.tip_height {
+                            window_txs = window_txs.saturating_add(u64::from(tip.header.tx_count));
+                        } else if let Some(b) = store.get_block_by_height(h)? {
+                            window_txs = window_txs.saturating_add(u64::from(b.header.tx_count));
+                        }
+                    }
 
-            let avg_ms = elapsed_ms as f64 / intervals as f64;
-            let tps = if elapsed_ms > 0 {
-                (window_txs as f64) / (elapsed_ms as f64 / 1000.0)
-            } else {
-                0.0
-            };
-            (Some(avg_ms), tps)
-        };
+                    let avg_ms = elapsed_ms as f64 / intervals as f64;
+                    let tps = if elapsed_ms > 0 {
+                        (window_txs as f64) / (elapsed_ms as f64 / 1000.0)
+                    } else {
+                        0.0
+                    };
+                    (Some(avg_ms), tps)
+                };
 
-        let (mempool_tx_count, mempool_bytes) = {
-            let mp = self.lock_mempool_read()?;
-            (mp.len(), mp.total_bytes())
-        };
+                let (mempool_tx_count, mempool_bytes) = {
+                    let mp = self.lock_mempool_read()?;
+                    (mp.len(), mp.total_bytes())
+                };
 
-        drop(engine);
+                Ok((
+                    meta,
+                    tip,
+                    circulating_supply_atomic,
+                    mode,
+                    avg_block_time_ms,
+                    recent_tps,
+                    mempool_tx_count,
+                    mempool_bytes,
+                ))
+            })?;
 
         Ok(NetworkStatusDto {
             network: self.inner.config.network,
@@ -307,27 +404,26 @@ impl RpcService {
             return Ok(Vec::new());
         }
         let capped = limit.min(MAX_PAGE_LIMIT);
-        let engine = self.lock_engine()?;
-        let meta = engine.chain_meta()?;
-        let mode = engine.mode();
         let network = self.inner.config.network;
+        self.with_store(|store, mode| {
+            let meta = store.chain_meta()?;
+            let start = from_height
+                .map(|h| h.min(meta.tip_height))
+                .unwrap_or(meta.tip_height);
 
-        let start = from_height
-            .map(|h| h.min(meta.tip_height))
-            .unwrap_or(meta.tip_height);
-
-        let mut out = Vec::with_capacity(capped);
-        let mut h = start;
-        loop {
-            if let Some(block) = engine.store().get_block_by_height(h)? {
-                out.push(block_to_summary(&block, network, mode)?);
+            let mut out = Vec::with_capacity(capped);
+            let mut h = start;
+            loop {
+                if let Some(block) = store.get_block_by_height(h)? {
+                    out.push(block_to_summary(&block, network, mode)?);
+                }
+                if out.len() >= capped || h == 0 {
+                    break;
+                }
+                h -= 1;
             }
-            if out.len() >= capped || h == 0 {
-                break;
-            }
-            h -= 1;
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Looks up a committed block by decimal height (e.g. `"0"`, `"42"`) or 96-char SHA-384 hex hash.
@@ -348,27 +444,25 @@ impl RpcService {
 
     /// Looks up a committed block strictly by block height.
     pub fn block_by_height(&self, height: u64) -> Result<BlockDetailDto, RpcError> {
-        let engine = self.lock_engine()?;
-        let mode = engine.mode();
         let network = self.inner.config.network;
-        let block = engine
-            .store()
-            .get_block_by_height(height)?
-            .ok_or_else(|| RpcError::NotFound(format!("block at height {height} not found")))?;
-        block_to_detail(&block, network, mode)
+        self.with_store(|store, mode| {
+            let block = store
+                .get_block_by_height(height)?
+                .ok_or_else(|| RpcError::NotFound(format!("block at height {height} not found")))?;
+            block_to_detail(&block, network, mode)
+        })
     }
 
     /// Looks up a committed block strictly by 96-char SHA-384 hex hash.
     pub fn block_by_hash(&self, hash_hex: &str) -> Result<BlockDetailDto, RpcError> {
         let hash = parse_hex_hash(hash_hex, "block hash")?;
-        let engine = self.lock_engine()?;
-        let mode = engine.mode();
         let network = self.inner.config.network;
-        let block = engine
-            .store()
-            .get_block_by_hash(&hash)?
-            .ok_or_else(|| RpcError::NotFound(format!("block '{hash}' not found")))?;
-        block_to_detail(&block, network, mode)
+        self.with_store(|store, mode| {
+            let block = store
+                .get_block_by_hash(&hash)?
+                .ok_or_else(|| RpcError::NotFound(format!("block '{hash}' not found")))?;
+            block_to_detail(&block, network, mode)
+        })
     }
 
     /// Returns up to `limit` most recently committed transactions across descending blocks.
@@ -377,36 +471,35 @@ impl RpcService {
             return Ok(Vec::new());
         }
         let capped = limit.min(MAX_PAGE_LIMIT);
-        let engine = self.lock_engine()?;
-        let meta = engine.chain_meta()?;
-        let mode = engine.mode();
         let network = self.inner.config.network;
+        self.with_store(|store, mode| {
+            let meta = store.chain_meta()?;
+            let mut out = Vec::with_capacity(capped);
+            let mut h = meta.tip_height;
+            let mut scanned: u64 = 0;
 
-        let mut out = Vec::with_capacity(capped);
-        let mut h = meta.tip_height;
-        let mut scanned: u64 = 0;
-
-        while h > 0 && out.len() < capped && scanned < MAX_RECENT_TX_BLOCK_SCAN {
-            if let Some(block) = engine.store().get_block_by_height(h)?
-                && !block.transactions.is_empty()
-            {
-                let block_hash = block.hash()?;
-                for tx in block.transactions.iter().rev() {
-                    out.push(tx_to_dto(
-                        tx,
-                        network,
-                        Some((block.header.height, &block_hash, mode)),
-                        None,
-                    )?);
-                    if out.len() >= capped {
-                        break;
+            while h > 0 && out.len() < capped && scanned < MAX_RECENT_TX_BLOCK_SCAN {
+                if let Some(block) = store.get_block_by_height(h)?
+                    && !block.transactions.is_empty()
+                {
+                    let block_hash = block.hash()?;
+                    for tx in block.transactions.iter().rev() {
+                        out.push(tx_to_dto(
+                            tx,
+                            network,
+                            Some((block.header.height, &block_hash, mode)),
+                            None,
+                        )?);
+                        if out.len() >= capped {
+                            break;
+                        }
                     }
                 }
+                h -= 1;
+                scanned += 1;
             }
-            h -= 1;
-            scanned += 1;
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Looks up a transaction by 96-char SHA-384 hex ID, checking committed `redb` storage first
@@ -415,17 +508,18 @@ impl RpcService {
         let tx_id = parse_hex_hash(txid_hex, "transaction id")?;
         let network = self.inner.config.network;
 
-        {
-            let engine = self.lock_engine()?;
-            let mode = engine.mode();
-            if let Some((tx, loc)) = engine.store().get_transaction(&tx_id)? {
-                return tx_to_dto(
+        if let Some(dto) = self.with_store(|store, mode| {
+            if let Some((tx, loc)) = store.get_transaction(&tx_id)? {
+                return Ok(Some(tx_to_dto(
                     &tx,
                     network,
                     Some((loc.block_height, &loc.block_hash, mode)),
                     None,
-                );
+                )?));
             }
+            Ok(None)
+        })? {
+            return Ok(dto);
         }
 
         {
@@ -451,16 +545,14 @@ impl RpcService {
         let network = self.inner.config.network;
         let address_bech32m = addr.to_bech32m(network)?;
 
-        let (acct, confirmed_tx_count, confirmed_txs) = {
-            let engine = self.lock_engine()?;
-            let mode = engine.mode();
-            let acct = engine.account(&addr)?;
-            let tx_ids = engine.store().get_account_tx_ids(&addr)?;
+        let (acct, confirmed_tx_count, confirmed_txs) = self.with_store(|store, mode| {
+            let acct = store.get_account(&addr)?;
+            let tx_ids = store.get_account_tx_ids(&addr)?;
             let total_count = tx_ids.len();
 
             let mut txs = Vec::with_capacity(total_count.min(MAX_PAGE_LIMIT));
             for tx_id in tx_ids.iter().rev().take(MAX_PAGE_LIMIT) {
-                if let Some((tx, loc)) = engine.store().get_transaction(tx_id)? {
+                if let Some((tx, loc)) = store.get_transaction(tx_id)? {
                     txs.push(tx_to_dto(
                         &tx,
                         network,
@@ -469,8 +561,8 @@ impl RpcService {
                     )?);
                 }
             }
-            (acct, total_count, txs)
-        };
+            Ok((acct, total_count, txs))
+        })?;
 
         let pending_txs = {
             let mp = self.lock_mempool_read()?;
@@ -542,14 +634,19 @@ impl RpcService {
         let amount_elv = format_elv(tx.unsigned.amount);
         let fee_elv = format_elv(tx.unsigned.fee);
 
-        {
-            let engine = self.lock_engine()?;
-            if engine.store().get_tx_location(&tx_id)?.is_some() {
+        let tx_for_gossip = tx.clone();
+        self.with_store(|store, _| {
+            if store.get_tx_location(&tx_id)?.is_some() {
                 return Err(CoreError::DuplicateTransaction(tx_id).into());
             }
-            let sender_acct = engine.account(&tx.unsigned.sender)?;
+            let sender_acct = store.get_account(&tx.unsigned.sender)?;
             let mut mp = self.lock_mempool_write()?;
             mp.submit(tx, sender_acct)?;
+            Ok(())
+        })?;
+
+        if let Some(ref gossip_tx) = self.inner.tx_broadcast {
+            let _ = gossip_tx.send(tx_for_gossip);
         }
 
         let _ = self.inner.events.send(ChainEvent::PendingTx {
@@ -562,8 +659,7 @@ impl RpcService {
 
         if self.inner.config.auto_seal_on_submit {
             let _ = self.seal_pending_block()?;
-            let engine = self.lock_engine()?;
-            if let Some(loc) = engine.store().get_tx_location(&tx_id)? {
+            if let Some(loc) = self.with_store(|store, _| Ok(store.get_tx_location(&tx_id)?))? {
                 return Ok(SubmitTxResponse {
                     tx_id: tx_id.to_hex(),
                     status: "confirmed".to_string(),
@@ -585,10 +681,17 @@ impl RpcService {
     /// [`SingleNodeEngine::seal_block`], prunes committed/stale mempool entries, and broadcasts
     /// [`ChainEvent::NewBlock`]. Returns `Ok(None)` if no executable transactions are pending.
     pub fn seal_pending_block(&self) -> Result<Option<BlockSummaryDto>, RpcError> {
+        let RpcBackend::SingleNode(ref engine_mutex) = self.inner.backend else {
+            // In multi-node Tendermint BFT mode, blocks are finalized via >2/3 ML-DSA-87 QCs,
+            // never sealed unilaterally by a single node.
+            return Ok(None);
+        };
         let network = self.inner.config.network;
 
         let (summary, event) = {
-            let engine = self.lock_engine()?;
+            let engine = engine_mutex
+                .lock()
+                .map_err(|_| RpcError::Internal("consensus engine lock poisoned".into()))?;
             let world_state = engine.world_state()?;
             let tip = engine.tip_block()?;
             let mode = engine.mode();
@@ -661,10 +764,9 @@ impl RpcService {
             let faucet_addr = faucet.address;
             let drip_amount = faucet.config.drip_amount;
 
-            let (tx_id, fee_atomic) = {
-                let engine = self.lock_engine()?;
-                let meta = engine.chain_meta()?;
-                let faucet_acct = engine.account(&faucet_addr)?;
+            let (tx_id, fee_atomic, signed_for_gossip) = self.with_store(|store, _| {
+                let meta = store.chain_meta()?;
+                let faucet_acct = store.get_account(&faucet_addr)?;
                 let mut mp = self.lock_mempool_write()?;
 
                 let pending_count = mp.pending_for_sender(&faucet_addr).len() as u64;
@@ -684,9 +786,14 @@ impl RpcService {
                     faucet.config.keypair.algorithm(),
                 )?;
                 let signed = unsigned.sign(&faucet.config.keypair)?;
+                let tx_for_gossip = signed.clone();
                 let tx_id = mp.submit(signed, faucet_acct)?;
-                (tx_id, meta.min_tx_fee)
-            };
+                Ok((tx_id, meta.min_tx_fee, tx_for_gossip))
+            })?;
+
+            if let Some(ref gossip_tx) = self.inner.tx_broadcast {
+                let _ = gossip_tx.send(signed_for_gossip);
+            }
 
             faucet.last_drip_by_addr.insert(recipient, Instant::now());
 
@@ -705,13 +812,8 @@ impl RpcService {
         // Seal immediately so wallet users see their faucet funds confirmed promptly.
         let _ = self.seal_pending_block()?;
 
-        let block_height = {
-            let engine = self.lock_engine()?;
-            engine
-                .store()
-                .get_tx_location(&tx_id)?
-                .map(|loc| loc.block_height)
-        };
+        let block_height =
+            self.with_store(|store, _| Ok(store.get_tx_location(&tx_id)?.map(|loc| loc.block_height)))?;
 
         Ok(FaucetResponse {
             tx_id: tx_id.to_hex(),
@@ -757,13 +859,19 @@ impl RpcService {
         Ok(addr)
     }
 
-    fn lock_engine(
+    fn with_store<R>(
         &self,
-    ) -> Result<std::sync::MutexGuard<'_, SingleNodeEngine<RedbLedgerStore>>, RpcError> {
-        self.inner
-            .engine
-            .lock()
-            .map_err(|_| RpcError::Internal("consensus engine lock poisoned".into()))
+        f: impl FnOnce(&RedbLedgerStore, ConsensusMode) -> Result<R, RpcError>,
+    ) -> Result<R, RpcError> {
+        match &self.inner.backend {
+            RpcBackend::SingleNode(mutex) => {
+                let engine = mutex
+                    .lock()
+                    .map_err(|_| RpcError::Internal("consensus engine lock poisoned".into()))?;
+                f(engine.store(), engine.mode())
+            }
+            RpcBackend::BftShared { store } => f(store.as_ref(), ConsensusMode::TendermintBft),
+        }
     }
 
     fn lock_mempool_read(&self) -> Result<std::sync::RwLockReadGuard<'_, Mempool>, RpcError> {

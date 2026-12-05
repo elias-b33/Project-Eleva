@@ -19,6 +19,7 @@ eleva-core = { workspace = true }
 eleva-storage = { workspace = true }
 eleva-consensus = { workspace = true }
 eleva-mempool = { workspace = true }
+eleva-network = { workspace = true }
 eleva-rpc = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

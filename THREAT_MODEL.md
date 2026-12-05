@@ -27,7 +27,8 @@ We analyze five adversary classes:
 - **Controls**:
   - **[IMPLEMENTED — M1/M2]**: All wallet keys, transaction signatures, and block proposer signatures use **ML-DSA-87 (NIST FIPS 204, Security Category 5)** — no ECDSA/Ed25519 anywhere in the ledger or consensus state machine.
   - **[IMPLEMENTED — M1/M2]**: All ledger hashes use **SHA-384** (192-bit Grover preimage strength); wallet encryption uses **AES-256-GCM** (128-bit Grover strength); address format embeds `alg_id` for cryptographic agility to **SLH-DSA (FIPS 205)** if lattice assumptions weaken.
-  - **[PROPOSED / PLANNED — M4/M6]**: Optional SLH-DSA secondary signature scheme (M6). For `libp2p` transport (M4), prefer `libp2p-quic` with hybrid PQ TLS 1.3 (`X25519MLKEM768`); explicitly document that upstream `libp2p-identity` (Ed25519) and `libp2p-noise` (X25519) are **not** post-quantum and never trust transport identity for ledger authenticity.
+  - **[IMPLEMENTED — M4]**: `libp2p 0.57.1` (with `libp2p-quic 0.14.0` patching CVE-2026-61544) dual TCP+Noise & QUIC transport explicitly documented as untrusted for ledger authenticity; every gossiped transaction, BFT proposal, vote, and synced block Quorum Certificate is independently verified with **ML-DSA-87**.
+  - **[PROPOSED / PLANNED — M6 / Future]**: Optional SLH-DSA secondary signature scheme (M6); upstream `libp2p-identity` ML-DSA & hybrid PQ-Noise adoption once standardized.
 - **Residual Risk**: Harvest-now-decrypt-later against P2P metadata if TCP+Noise is used; theoretical future cryptanalytic break in Module-LWE/ML-DSA (mitigated by algorithm agility toward hash-based SLH-DSA).
 
 ### T2. Signature Forgery & Algorithm Substitution
@@ -41,7 +42,7 @@ We analyze five adversary classes:
 - **Threat**: A block proposer or validator produces invalid state transitions, omits valid fees, signs conflicting blocks at the same height (equivocation), or attempts to steal funds.
 - **Controls**:
   - **[IMPLEMENTED — M2]**: Every full node independently re-executes all transactions, verifies all ML-DSA-87 signatures, checks `tx_merkle_root`, `state_root`, and supply conservation before committing any block. A malicious proposer cannot fabricate balances or forge user transactions.
-  - **[PROPOSED / PLANNED — M4]**: Tendermint BFT requires $\ge \frac{2}{3}n + 1$ distinct ML-DSA-87 Precommit signatures for finality, tolerating up to $f < n/3$ Byzantine validators; equivocation detector generates verifiable `EquivocationEvidence`.
+  - **[IMPLEMENTED — M4]**: Tendermint BFT requires $\ge \frac{2}{3}n + 1$ distinct ML-DSA-87 Precommit signatures for finality, tolerating up to $f < n/3$ Byzantine validators; equivocation detector captures and verifies cryptographic `EquivocationEvidence` (verified by adversarial 4-node tests).
   - **[PROPOSED — Post-M4]**: On-chain bonded Proof-of-Stake slashing of equivocating validators.
 - **Residual Risk**: In M2/M3 single-node mode there is no BFT quorum (explicitly documented as dev/single-node mode); if $\ge 1/3$ validators collude in M4, liveness halts, and if $\ge 2/3$ collude, safety can be violated.
 
@@ -56,7 +57,7 @@ We analyze five adversary classes:
 - **Threat**: Network splits into isolated subsets of nodes, risking diverging chains (safety failure) or permanent stalls.
 - **Controls**:
   - **[IMPLEMENTED — M2]**: Deterministic state machine guarantees identical chain tip when synchronized over the same block sequence.
-  - **[PROPOSED / PLANNED — M4]**: Tendermint BFT favors **Safety over Liveness** under partitions: no partition with $\le 2/3$ voting power can finalize a conflicting block; once connectivity heals (after GST), lagging nodes catch up via verified block-sync with ML-DSA-87 Quorum Certificates.
+  - **[IMPLEMENTED — M4]**: Tendermint BFT favors **Safety over Liveness** under partitions: verified via 2-vs-2 partition test proving neither side finalizes a conflicting block, and upon healing all nodes converge on an identical ML-DSA-87 Quorum Certificate and catch up via `/eleva/v1/sync/1.0.0`.
 - **Residual Risk**: Prolonged partitions where no partition holds $> 2/3$ voting power halt block production until healed (fundamental FLP/CAP property of BFT).
 
 ### T6. Eclipse Attacks

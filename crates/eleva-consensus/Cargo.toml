@@ -10,6 +10,7 @@ eleva-crypto = { workspace = true }
 eleva-core = { workspace = true }
 eleva-storage = { workspace = true }
 thiserror = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

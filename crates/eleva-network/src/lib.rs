@@ -1,0 +1,47 @@
+//! Project Eleva (`ELV`) — Post-Quantum-Aware `libp2p` P2P Networking Layer.
+//!
+//! Provides Gossipsub transaction & Tendermint BFT consensus dissemination
+//! (`/eleva/v1/txs`, `/eleva/v1/consensus`) and length-prefixed canonical ECBE block/status
+//! catch-up synchronization (`/eleva/v1/sync/1.0.0`) over dual `TCP+Noise+Yamux` and `QUIC`
+//! transports via `libp2p 0.57.1`.
+//!
+//! # Explicit Disclosure: Non-Post-Quantum Transport Dependencies
+//!
+//! Upstream `libp2p 0.57.1` still relies on classical cryptographic primitives at the
+//! transport layer:
+//! - `libp2p::identity` uses classical **Ed25519** keys to derive and authenticate `PeerId`.
+//! - `libp2p::noise` uses classical **X25519** key exchange over TCP connections.
+//! - `libp2p::quic` uses **TLS 1.3** (`rustls`) for UDP transport security.
+//!
+//! ## Architectural Mitigation (Zero Trust in Transport Identity)
+//!
+//! `eleva-network` treats libp2p transport identity (`PeerId`, Noise handshakes, and
+//! Gossipsub Ed25519 transport envelopes) as **completely untrusted** for blockchain ledger
+//! and consensus security:
+//! - Every transaction carries its own independent **ML-DSA-87 (NIST FIPS 204)** signature
+//!   bound to its `chain_id` and sender address.
+//! - Every Tendermint BFT proposal, prevote, precommit, and synced block Quorum Certificate
+//!   carries independent **ML-DSA-87 (NIST FIPS 204)** validator signatures verified by
+//!   `eleva-consensus` against the canonical `ValidatorSet` before any state mutation.
+//! - A future cryptographically relevant quantum computer (CRQC) capable of forging Ed25519
+//!   `PeerId`s or breaking classical X25519 transport handshakes still **cannot** forge
+//!   transactions, forge blocks, equivocate on behalf of an honest validator, or bypass
+//!   ML-DSA-87 Quorum Certificate finality.
+
+pub mod behaviour;
+pub mod error;
+pub mod protocol;
+pub mod service;
+
+pub use behaviour::ElevaBehaviour;
+pub use error::NetworkError;
+pub use libp2p::{Multiaddr, PeerId, request_response::ResponseChannel};
+pub use protocol::{
+    ElevaSyncCodec, MAX_GOSSIP_MESSAGE_BYTES, MAX_SYNC_BLOCKS_PER_REQUEST, MAX_SYNC_ERROR_BYTES,
+    MAX_SYNC_QC_BYTES, MAX_SYNC_REQUEST_BYTES, MAX_SYNC_RESPONSE_BYTES, SYNC_PROTOCOL,
+    SyncRequest, SyncResponse, TOPIC_CONSENSUS, TOPIC_TXS,
+};
+pub use service::{
+    DEFAULT_MAX_PEERS, P2pCommand, P2pConfig, P2pEvent, P2pHandle, spawn_p2p,
+    spawn_p2p_with_peers_counter,
+};

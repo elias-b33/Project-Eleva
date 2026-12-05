@@ -19,7 +19,7 @@
 | **Serialization & Parsing** | Canonical ECBE binary encoding, pre-allocation bounds (`MAX_TX_BYTES`, `MAX_BLOCK_BYTES`, `MAX_MEMO_BYTES`), strict trailing-byte rejection | Structured `cargo-fuzz` harnesses for all decoders & validators (M6) |
 | **Persistence & Recovery** | Crash-safe ACID `redb` atomic commits; cold-restart genesis check, full state-root recomputation & supply conservation verification; simulated abrupt crash & torn `WriteTransaction` rollback test suite (M3) | — |
 | **Mempool & RPC** | Signature-verified DoS-bounded mempool (`max_txs`, `max_bytes`, `max_per_sender`, contiguous nonce queues, >=10% RBF, cumulative balance check); Axum REST/JSON-RPC 2.0/WS with 64 KiB body cap, sliding-window write rate limiter & testnet-only cooldown faucet (M3) | — |
-| **Consensus & Networking** | Single-node ML-DSA-87 signed block producer (explicitly non-BFT dev mode) | Tendermint BFT with ML-DSA-87 QCs & equivocation detection over `libp2p` QUIC/Gossipsub (M4); documented non-PQ transport caveats |
+| **Consensus & Networking** | Single-node dev producer (`elevad devnet`) AND multi-node **Tendermint BFT** (`elevad testnet`) with >2/3 **ML-DSA-87 Quorum Certificates**, verifiable `EquivocationEvidence`, anti-self-equivocation guard, and `libp2p 0.57.1` dual TCP+Noise & QUIC Gossipsub + length-bounded block sync (M4); non-PQ `libp2p` transport caveats explicitly disclosed | Permissionless bonded PoS staking/slashing & persistent disk BFT WAL (post-M4); upstream hybrid PQ `libp2p` transport migration |
 | **Supply Chain** | Minimal pure-Rust core dependencies, pinned workspace versions, committed `Cargo.lock` & `rust-toolchain.toml` | `cargo audit` / `cargo deny` checks & reproducible Docker builds (M4/M6) |
 
 ---

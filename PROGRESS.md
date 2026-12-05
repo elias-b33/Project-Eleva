@@ -7,25 +7,27 @@
 | **M0** | Architecture, threat model, protocol spec, repository & Rust `1.100.1` setup | **Completed** | `ARCHITECTURE.md`, `PROTOCOL.md`, `THREAT_MODEL.md`, `SECURITY.md`, `README.md`, pinned `Cargo.toml` + `Cargo.lock` + `rust-toolchain.toml` |
 | **M1** | Post-quantum wallet & ML-DSA-87 transaction signatures (`eleva-crypto`, `eleva-core`, `eleva-cli`) | **Completed** | **12/12** `eleva-crypto` tests passing: NIST SHA-384 CAVP vectors, byte-for-byte differential `fips204 0.5.0` vs RustCrypto `ml-dsa 0.1.2` cross-verification, strict Bech32m, BIP-39+HKDF-SHA384, Argon2id 64MiB + AES-256-GCM keystore & `<REDACTED>` key hygiene |
 | **M2** | Single-node blockchain, ACID `redb` persistence, node restart demo (`eleva-core`, `eleva-storage`, `eleva-consensus`, `eleva-node`, `eleva-cli`) | **Completed** | **33/33** baseline tests passing; live release-mode `eleva-cli demo-m2` passed end-to-end |
-| **M3** | Mempool, Axum JSON-RPC 2.0 / REST / WebSocket API, testnet faucet & crash-recovery hardening (`eleva-mempool`, `eleva-rpc`, `elevad run/devnet`) | **Completed** | **55/55** workspace tests passing (`cargo clippy --workspace --all-targets -- -D warnings` = 0 warnings), including DoS/RBF mempool tests, torn `WriteTransaction` rollback tests, live TCP HTTP+WebSocket tests & RPC cold-restart persistence |
-| **M4** | Multi-node `libp2p` synchronization, Tendermint BFT consensus (ML-DSA-87 QCs) & 4-node Docker testnet | In Progress | Next milestone |
-| **M5** | Tauri v2 desktop wallet & Next.js dark-themed live block explorer | Planned | — |
+| **M3** | Mempool, Axum JSON-RPC 2.0 / REST / WebSocket API, testnet faucet & crash-recovery hardening (`eleva-mempool`, `eleva-rpc`, `elevad run/devnet`) | **Completed** | **55/55** workspace tests passing (DoS/RBF mempool, torn `WriteTransaction` rollback, live TCP HTTP+WS & RPC cold-restart persistence) |
+| **M4** | Multi-node `libp2p 0.57.1` synchronization, Tendermint BFT consensus (ML-DSA-87 QCs), `elevad testnet` & 4-node Docker Compose testnet | **Completed** | **67/67** workspace tests passing (`clippy --workspace --all-targets -- -D warnings` = 0 warnings): 4-node BFT finality, offline proposer failover, Byzantine equivocation evidence, 2-vs-2 partition safety, real `libp2p` QUIC/TCP Gossipsub & 5th-node block sync, valid Compose spec |
+| **M5** | Tauri v2 desktop wallet (`apps/wallet`) & Next.js dark-themed live block explorer (`apps/explorer`) | In Progress | Parallel build underway |
 | **M6** | Property-based testing, fuzzing, SLH-DSA optional agility, benchmarks & final docs | Planned | — |
 
 ---
 
-## Verification Matrix (M0–M3)
+## Verification Matrix (M0–M4)
 
 Command run on `rustc 1.100.1 (x86_64-pc-windows-msvc)`:
-- `cargo clippy --workspace --all-targets -- -D warnings`: **PASSED (0 warnings)**
-- `cargo test --workspace`: **55 passed, 0 failed, 0 ignored**
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASSED (0 warnings across 9 crates)**
+- `cargo test --workspace`: **67 passed, 0 failed, 0 ignored**
   - `eleva-crypto` (`tests/security_vectors.rs`): **12 passed**
   - `eleva-core` (`tests/security_invariants.rs`): **9 passed**
-  - `eleva-storage` (unit + `persistence.rs` + `crash_recovery.rs`): **11 passed** (2 unit + 6 persistence/tamper + 3 crash/torn-tx rollback)
-  - `eleva-consensus` (`tests/single_node.rs`): **3 passed**
-  - `eleva-mempool` (`tests/mempool_tests.rs`): **10 passed** (ML-DSA-87 admission, RBF, nonce queues, cumulative balance, eviction, block selection, pruning)
-  - `eleva-rpc` (`tests/rpc_api.rs`): **8 passed** (REST, JSON-RPC 2.0, live TCP WebSocket events, 64 KiB cap, 429 rate-limit/cooldown, MainnetReserved faucet guard)
+  - `eleva-storage` (unit + `persistence.rs` + `crash_recovery.rs`): **11 passed**
+  - `eleva-consensus` (`single_node.rs` + `tendermint_bft.rs`): **9 passed** (3 single-node + 6 Tendermint BFT safety/liveness/equivocation/partition)
+  - `eleva-mempool` (`tests/mempool_tests.rs`): **10 passed**
+  - `eleva-network` (unit + `tests/p2p_sync.rs`): **6 passed** (3 protocol codec unit + 3 real multi-node localhost TCP+Noise/QUIC Gossipsub & sync)
+  - `eleva-rpc` (`tests/rpc_api.rs`): **8 passed**
   - `eleva-node` (`node_lifecycle.rs` + `rpc_restart.rs`): **2 passed**
+- `docker compose -f docker/docker-compose.yml config -q`: **PASSED**
 - `cargo run --release --bin eleva-cli -- demo-m2`: **PASSED (exit code 0)**
 
 ---
@@ -48,14 +50,14 @@ Command run on `rustc 1.100.1 (x86_64-pc-windows-msvc)`:
 
 ## Changelog
 
+### 2026-12-05 — Milestone M4 Completed & Pushed
+- Implemented **Tendermint BFT** (`eleva-consensus/src/bft.rs`) with deterministic round-robin proposers, >2/3 **ML-DSA-87 Quorum Certificates**, cryptographic `EquivocationEvidence`, anti-self-equivocation guard, locked/valid polka rules, and 6 adversarial 4-node fault-tolerance tests (normal finality, offline proposer failover, Byzantine equivocation, 2-vs-2 partition safety, out-of-order gossip).
+- Implemented `eleva-network` (`libp2p 0.57.1` dual TCP+Noise+Yamux & QUIC `0.14.0`, SHA-384 Gossipsub `/eleva/v1/txs` & `/eleva/v1/consensus`, length-bounded `/eleva/v1/sync/1.0.0`, explicit non-PQ transport disclosure) verified across 3 real multi-node localhost integration tests.
+- Extended `eleva-rpc` (`RpcService::new_bft` + P2P tx broadcast hook + live `active_peers` handle) and `elevad testnet` matching `docker/Dockerfile` & `docker/docker-compose.yml` (4-node reproducible BFT testnet).
+- All **67/67** workspace tests and `clippy -- -D warnings` pass cleanly.
+
 ### 2026-12-05 — Milestone M3 Completed & Pushed
-- Added `eleva-mempool`: ML-DSA-87 signature-verified admission, contiguous per-sender nonce queues, >=10% Replace-By-Fee, cumulative queued balance checks, DoS caps (`max_txs`, `max_bytes`, `max_per_sender`), lowest-fee tail eviction, fee-prioritized nonce-safe block selection, and post-commit pruning.
-- Added `eleva-rpc`: Axum 0.8.9 server exposing REST (`/health`, `/api/v1/status`, `/blocks`, `/txs`, `/address`, `/mempool`, `/tx/submit`, `/faucet`), JSON-RPC 2.0 (`/rpc`), and RFC 6455 WebSocket (`/ws`) live chain events, hardened with a 64 KiB body cap, sliding-window write rate limiter, and testnet-only cooldown faucet.
-- Upgraded `elevad` with async `elevad run` and one-command persistent `elevad devnet`.
-- Hardened `eleva-storage` verification with simulated abrupt crash / uncommitted `WriteTransaction` rollback tests and multi-block cold-restart RPC tests.
-- All **55/55** workspace tests and `clippy -- -D warnings` pass cleanly.
+- Added `eleva-mempool`, `eleva-rpc`, `elevad run` / `elevad devnet`, and `eleva-storage` crash-recovery tests (**55/55** passing).
 
 ### 2026-12-05 — Milestones M0, M1 & M2 Completed & Pushed
-- Installed pinned Rust `1.100.1` (`x86_64-pc-windows-msvc`) and initialized GitHub repository (`elias-b33/Project-Eleva`).
-- Authored living documentation (`ARCHITECTURE.md`, `PROTOCOL.md`, `THREAT_MODEL.md`, `SECURITY.md`, `PROGRESS.md`, `README.md`).
-- Implemented `eleva-crypto`, `eleva-core`, `eleva-storage`, `eleva-consensus`, `eleva-node`, `eleva-cli`, and verified all 33 baseline tests + live release-mode `demo-m2`.
+- Installed pinned Rust `1.100.1`, authored specs, implemented `eleva-crypto`, `eleva-core`, `eleva-storage`, `eleva-consensus`, `eleva-node`, `eleva-cli`, and verified **33/33** baseline tests + live release `demo-m2`.

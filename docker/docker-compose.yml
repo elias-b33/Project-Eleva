@@ -1,0 +1,161 @@
+# ==============================================================================
+# Project Eleva (ELV) — Reproducible 4-Node Tendermint BFT Docker Testnet
+# ==============================================================================
+# NOTICE: EXPERIMENTAL RESEARCH TESTNET ONLY.
+# - Uses deterministic testnet validator keys & test ELV supply (ZERO real value).
+# - Runs 4 Tendermint BFT validators (n = 4, quorum = 3, tolerates f = 1 fault)
+#   authenticated with NIST FIPS 204 ML-DSA-87 Quorum Certificates over libp2p.
+# - NOT production-ready and NOT externally security audited.
+#
+# Usage (from repository root):
+#   docker compose -f docker/docker-compose.yml up --build
+#
+# Live RPC endpoints exposed on localhost:
+#   eleva-node-0: http://127.0.0.1:8545/api/v1/status
+#   eleva-node-1: http://127.0.0.1:8546/api/v1/status
+#   eleva-node-2: http://127.0.0.1:8547/api/v1/status
+#   eleva-node-3: http://127.0.0.1:8548/api/v1/status
+# ==============================================================================
+
+x-eleva-common: &eleva-common
+  image: eleva-node:testnet
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  restart: unless-stopped
+  environment:
+    RUST_LOG: ${RUST_LOG:-info}
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8545/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+    start_period: 10s
+
+services:
+  eleva-node-0:
+    <<: *eleva-common
+    container_name: eleva-node-0
+    command:
+      - testnet
+      - --validator-index
+      - "0"
+      - --validator-count
+      - "4"
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - /ip4/0.0.0.0/tcp/9000
+      - --rpc-addr
+      - 0.0.0.0:8545
+    ports:
+      # Bound to loopback by default to avoid exposing experimental testnet RPC to LAN.
+      - "127.0.0.1:8545:8545"
+    volumes:
+      - eleva-node-0-data:/data
+    networks:
+      eleva-testnet:
+        ipv4_address: 172.28.0.10
+
+  eleva-node-1:
+    <<: *eleva-common
+    container_name: eleva-node-1
+    depends_on:
+      eleva-node-0:
+        condition: service_healthy
+    command:
+      - testnet
+      - --validator-index
+      - "1"
+      - --validator-count
+      - "4"
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - /ip4/0.0.0.0/tcp/9000
+      - --rpc-addr
+      - 0.0.0.0:8545
+      - --bootnode
+      - /ip4/172.28.0.10/tcp/9000
+    ports:
+      - "127.0.0.1:8546:8545"
+    volumes:
+      - eleva-node-1-data:/data
+    networks:
+      eleva-testnet:
+        ipv4_address: 172.28.0.11
+
+  eleva-node-2:
+    <<: *eleva-common
+    container_name: eleva-node-2
+    depends_on:
+      eleva-node-0:
+        condition: service_healthy
+    command:
+      - testnet
+      - --validator-index
+      - "2"
+      - --validator-count
+      - "4"
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - /ip4/0.0.0.0/tcp/9000
+      - --rpc-addr
+      - 0.0.0.0:8545
+      - --bootnode
+      - /ip4/172.28.0.10/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.11/tcp/9000
+    ports:
+      - "127.0.0.1:8547:8545"
+    volumes:
+      - eleva-node-2-data:/data
+    networks:
+      eleva-testnet:
+        ipv4_address: 172.28.0.12
+
+  eleva-node-3:
+    <<: *eleva-common
+    container_name: eleva-node-3
+    depends_on:
+      eleva-node-0:
+        condition: service_healthy
+    command:
+      - testnet
+      - --validator-index
+      - "3"
+      - --validator-count
+      - "4"
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - /ip4/0.0.0.0/tcp/9000
+      - --rpc-addr
+      - 0.0.0.0:8545
+      - --bootnode
+      - /ip4/172.28.0.10/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.11/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.12/tcp/9000
+    ports:
+      - "127.0.0.1:8548:8545"
+    volumes:
+      - eleva-node-3-data:/data
+    networks:
+      eleva-testnet:
+        ipv4_address: 172.28.0.13
+
+networks:
+  eleva-testnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  eleva-node-0-data:
+  eleva-node-1-data:
+  eleva-node-2-data:
+  eleva-node-3-data:
