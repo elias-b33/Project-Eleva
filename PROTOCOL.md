@@ -73,8 +73,8 @@ Defined tags:
 | Discriminant | Variant | Standard | PK Size | SK Size | Sig Size | Status |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
 | `0x01` | `MlDsa87` | NIST FIPS 204 | 2,592 B | 4,896 B | 4,627 B | **Implemented (M1)** |
-| `0x02` | `SlhDsaSha2_256s` | NIST FIPS 205 | 64 B | 128 B | 29,792 B | Reserved (M6 optional) |
-| `0x03` | `SlhDsaShake256s` | NIST FIPS 205 | 64 B | 128 B | 29,792 B | Reserved (M6 optional) |
+| `0x02` | `SlhDsaSha2_256s` | NIST FIPS 205 | 64 B | 128 B | 29,792 B | Addresses & signatures implemented (`slh-dsa` feature, default on); transactions not yet accepted (exceeds `MAX_TX_BYTES`; per-algorithm limit being added) |
+| `0x03` | `SlhDsaShake256s` | NIST FIPS 205 | 64 B | 128 B | 29,792 B | Addresses & signatures implemented (`slh-dsa` feature, default on); transactions not yet accepted (exceeds `MAX_TX_BYTES`; per-algorithm limit being added) |
 
 ### 4.3 FIPS 204 Context Strings (`ctx`)
 ML-DSA-87 supports a 0–255 byte domain-separation context string passed directly into FIPS 204 `ML-DSA.Sign` and `ML-DSA.Verify`:
@@ -88,12 +88,17 @@ This ensures a signature valid for one `chain_id` or object type can never valid
 - **Mnemonic**: 24-word BIP-39 English mnemonic from 256 bits of OS CSPRNG entropy (`OsRng`).
 - **Master Seed**: Standard 64-byte BIP-39 PBKDF2 seed (optional user passphrase).
 - **Per-Account Key Derivation**:
-  $$\xi_i = \text{HKDF-SHA384}(\text{ikm}=\text{master\_seed}, \text{salt}=\texttt{"ELEVA-HD-v1"}, \text{info}=\texttt{"m/44'/9876'/"} \parallel i_{\text{le32}})[0..32]$$
-  Then `(pk, sk) = ML-DSA-87.KeyGen_internal(xi_i)` (FIPS 204 Algorithm 6).
-- **Local Keystore Format (v1)**:
-  - KDF: **Argon2id** (`m = 65536 KiB`, `t = 3`, `p = 1`, random 32-byte salt -> 32-byte AES key).
-  - AEAD: **AES-256-GCM** with random 12-byte nonce and authenticated metadata (AAD = version + KDF params + wallet ID).
-  - Secret bytes are never written to disk in plaintext and never logged.
+  $$\xi_i = \text{HKDF-SHA384}(\text{ikm}=\text{master\_seed}, \text{salt}=\texttt{"ELEVA-HD-v1"}, \text{info}=\texttt{"m/44'/9876'/"} \parallel \text{alg\_id}_{\text{u8}} \parallel i_{\text{le32}})[0..32]$$
+  The one-byte algorithm id (`0x01` for ML-DSA-87) comes **before** the little-endian 32-bit account index, so the info string is 17 bytes and each algorithm derives independent keys from the same seed. Then `(pk, sk) = ML-DSA-87.KeyGen_internal(xi_i)` (FIPS 204 Algorithm 6).
+- **Local Keystore Format (v1, `eleva-cli` / `EncryptedKeystore`)**:
+  - KDF: **Argon2id** (`m = 65536 KiB`, `t = 3`, `p = 1`, random 32-byte salt -> 32-byte AES key). Parameters read from a file must lie within `8192 ≤ m ≤ 262144` KiB, `1 ≤ t ≤ 16`, `1 ≤ p ≤ 16`; files outside this range are rejected before any key derivation.
+  - AEAD: **AES-256-GCM** with random 12-byte nonce. AAD = `"ELEVA-KEYSTORE-v1|{version}|{alg_id}|{address_hex}|{m_cost_kib}|{t_cost}|{p_cost}"`.
+  - Written atomically (temp file created with mode `0600`, fsync, rename, directory fsync). Secret bytes are never written to disk in plaintext and never logged.
+- **Desktop Wallet Vault (`vault.eleva.json`, format v2)**:
+  - Same Argon2id / AES-256-GCM parameters and limits; the ciphertext holds the BIP-39 mnemonic.
+  - The plaintext fields `network`, `rpc_url` and `accounts` (index, label, address, algorithm) are authenticated: AAD = `"ELEVA-VAULT-v2|"` followed by the JSON serialisation of `{version, kdf, kdf_params, salt_hex, cipher, network, rpc_url, accounts}` (that field order). Changing any of them without the password makes decryption fail. On unlock the wallet also re-derives every account and compares it with the stored address.
+  - Legacy v1 files (AAD = `"ELEVA-VAULT-v1|1|{m}|{t}|{p}"`, metadata unauthenticated) are decrypted with the v1 AAD and immediately re-sealed as v2 with the same key and salt and a fresh nonce.
+  - Metadata changes (new account, network/RPC switch) require an unlocked vault and re-seal the file with a fresh nonce. Written atomically with mode `0600`.
 
 ### 4.5 Address Format (`Address`)
 Raw binary address (`34 bytes`):
