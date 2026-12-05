@@ -9,8 +9,8 @@
 | **M2** | Single-node blockchain, ACID `redb` persistence, node restart demo (`eleva-core`, `eleva-storage`, `eleva-consensus`, `eleva-node`, `eleva-cli`) | **Completed** | **33/33** baseline tests passing; live release-mode `eleva-cli demo-m2` passed end-to-end |
 | **M3** | Mempool, Axum JSON-RPC 2.0 / REST / WebSocket API, testnet faucet & crash-recovery hardening (`eleva-mempool`, `eleva-rpc`, `elevad run/devnet`) | **Completed** | **55/55** workspace tests passing (DoS/RBF mempool, torn `WriteTransaction` rollback, live TCP HTTP+WS & RPC cold-restart persistence) |
 | **M4** | Multi-node `libp2p 0.57.1` synchronization, Tendermint BFT consensus (ML-DSA-87 QCs), `elevad testnet` & 4-node Docker Compose testnet | **Completed** | **67/67** workspace tests passing (`clippy --workspace --all-targets -- -D warnings` = 0 warnings): 4-node BFT finality, offline proposer failover, Byzantine equivocation evidence, 2-vs-2 partition safety, real `libp2p` QUIC/TCP Gossipsub & 5th-node block sync, valid Compose spec |
-| **M5** | Tauri v2 desktop wallet (`apps/wallet`) & Next.js dark-themed live block explorer (`apps/explorer`) | In Progress | Parallel build underway |
-| **M6** | Property-based testing, fuzzing, SLH-DSA optional agility, benchmarks & final docs | Planned | — |
+| **M5** | Tauri v2 desktop wallet (`apps/wallet`) & Next.js dark-themed live block explorer (`apps/explorer`) | **Completed** | Explorer: `tsc` 0 errors, `next build` clean (7 routes, 100% live RPC/WS). Wallet: `tsc` 0 errors, `vite build` clean, Tauri Rust backend `clippy` 0 warnings & **8/8** tests passing |
+| **M6** | Property-based testing, fuzzing, SLH-DSA optional agility, benchmarks & final docs | In Progress | Next milestone |
 
 ---
 
@@ -49,6 +49,10 @@ Command run on `rustc 1.100.1 (x86_64-pc-windows-msvc)`:
 ---
 
 ## Changelog
+
+### 2026-12-05 — Milestone M5 Completed & Pushed
+- Built `apps/explorer` (Next.js 16.5.0 + React 19 + TypeScript 5.9 + Tailwind CSS v4): dark-themed live explorer backed strictly by `eleva-rpc` REST & WebSocket `/ws`, pure `BigInt` atomic formatting, unified search, blocks/txs/address/mempool views, optional devnet/testnet faucet integration, and zero fabricated stats (`tsc` = 0 errors, `next build` = clean).
+- Built `apps/wallet` (Tauri v2.13.0 Rust backend + React 19/Vite/TypeScript dark UI): Rust-only ML-DSA-87 signing & Argon2id+AES-256-GCM vault isolation, multi-account HKDF-SHA384 derivation, 24-word BIP-39 creation/verification/recovery, mandatory transaction confirmation screen, encrypted backup export, live balance/history verification, network selector, and faucet (`clippy` = 0 warnings, **8/8** Rust vault tests passing, `tsc` + `vite build` clean).
 
 ### 2026-12-05 — Milestone M4 Completed & Pushed
 - Implemented **Tendermint BFT** (`eleva-consensus/src/bft.rs`) with deterministic round-robin proposers, >2/3 **ML-DSA-87 Quorum Certificates**, cryptographic `EquivocationEvidence`, anti-self-equivocation guard, locked/valid polka rules, and 6 adversarial 4-node fault-tolerance tests (normal finality, offline proposer failover, Byzantine equivocation, 2-vs-2 partition safety, out-of-order gossip).

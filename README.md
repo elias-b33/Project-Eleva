@@ -17,10 +17,11 @@
 - [SECURITY.md](SECURITY.md) — Security posture, cryptographic inventory, and key-hygiene rules
 - [PROGRESS.md](PROGRESS.md) — Living milestone status, test verification, and real measured benchmarks
 
-## Quick Start (M0–M4)
+## Quick Start (M0–M5)
 ```bash
-# Run full workspace test suite (crypto, core, storage, mempool, consensus BFT, libp2p P2P, RPC, node)
+# Run full Rust workspace test suite (67 tests) + Tauri wallet backend tests (8 tests)
 cargo test --workspace
+cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml
 
 # Run the M2 end-to-end demonstration (2 PQ wallets, transfer, verify, reject forged tx, node restart persistence)
 cargo run --release --bin eleva-cli -- demo-m2
@@ -30,4 +31,10 @@ cargo run --release --bin elevad -- devnet
 
 # Start the reproducible 4-node Tendermint BFT experimental testnet (Docker Compose, RPCs on 8545-8548)
 docker compose -f docker/docker-compose.yml up --build
+
+# Launch the dark-themed Next.js live Block Explorer (connects to http://127.0.0.1:8545)
+cd apps/explorer && npm install && npm run dev
+
+# Launch the Tauri v2 Post-Quantum Desktop Wallet
+cd apps/wallet && npm install && npm run tauri dev
 ```

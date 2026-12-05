@@ -109,7 +109,7 @@ We analyze five adversary classes:
     1. Secret keys (`4,896 B`) and seeds (`32 B`) wrapped in `Zeroizing` buffers wiped on drop.
     2. Custom `Debug` implementations strictly redact all secret fields (`"<REDACTED>"`); unit tests assert secret bytes never appear in formatted output.
     3. Keystore encrypted at rest using **Argon2id** (`64 MiB`, `t=3`, `p=1`) + **AES-256-GCM** with fresh OS CSPRNG salt and 96-bit nonce.
-  - **[PROPOSED / PLANNED — M5]**: Tauri v2 desktop wallet performs all key generation, decryption, and signing exclusively inside the Rust backend; private keys never cross IPC to the frontend UI, and explicit confirmation screens display exact recipient, amount, fee, nonce, and `chain_id`.
+  - **[IMPLEMENTED — M5]**: Tauri v2 desktop wallet (`apps/wallet/`) performs all BIP-39 generation, HKDF-SHA384 derivation, Argon2id+AES-256-GCM vault decryption, and ML-DSA-87 signing exclusively inside the Rust backend (`Zeroizing` memory wiped on lock); private keys never cross IPC to the frontend UI, verified by automated secret-leakage tests (`8/8` passing), and a mandatory confirmation modal displays exact recipient, amount, fee, nonce, `chain_id`, and `ML-DSA-87` badge before signing.
 - **Residual Risk**: Compromised host OS / root malware / physical cold-boot attacks can always inspect active process memory; hardware wallet / HSM signing is a future enhancement.
 
 ### T13. Dependency Supply-Chain Attacks

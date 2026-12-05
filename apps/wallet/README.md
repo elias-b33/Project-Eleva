@@ -1,0 +1,72 @@
+# Project Eleva (`ELV`) — Tauri v2 Post-Quantum Desktop Wallet
+
+> **Experimental Research Software — Devnet & Testnet Only**
+> Project Eleva has **not** undergone an external third-party security audit, must **never** be represented as "unhackable" or "NSA-proof", and carries zero real monetary value.
+
+## Security Architecture
+
+- **Rust-Only Key Isolation**: All BIP-39 24-word mnemonic generation, HKDF-SHA384 multi-account derivation (`eleva-crypto::HdWallet`), Argon2id + AES-256-GCM encrypted vault persistence (`vault.eleva.json`), encrypted keystore export (`EncryptedKeystore`), and NIST FIPS 204 **ML-DSA-87** transaction signing execute exclusively inside `apps/wallet/src-tauri/`.
+- **Zero JavaScript Key Access**: Private keys and master seeds never cross Tauri IPC, are never logged, and are never persisted in browser storage. Opening the UI in a regular browser shows a read-only Tauri-required banner instead of falling back to JavaScript keys.
+- **Zeroizing In-Memory Hygiene**: Unlocked secrets are held solely inside `Zeroizing` memory behind `Mutex<VaultRuntimeState>` and wiped immediately upon clicking **Lock Wallet**.
+- **Mandatory Pre-Sign Confirmation**: Every transfer queries live node RPC balance, nonce, chain ID, and minimum fee, presenting a full confirmation modal (`recipient`, `amount`, `fee`, `total debit`, `nonce`, `chain_id`, `ML-DSA-87 (NIST FIPS 204)`, exact ECBE byte size) before any signature is created.
+
+## Prerequisites
+
+- **Rust** `1.100.1+` (`cargo`, `clippy`)
+- **Node.js** `24+` (`npm`)
+- A running Project Eleva node for live balance, faucet, and broadcast:
+  - Local Devnet (`delv1...`): `cargo run -p eleva-node --bin elevad -- devnet` (listens on `http://127.0.0.1:8545`)
+  - 4-Node Docker Tendermint Testnet (`telv1...`): `docker compose -f docker/docker-compose.yml up --build` (exposes `http://127.0.0.1:8545`..`8548`)
+
+## Development & Build Commands
+
+Run from `apps/wallet/`:
+
+```bash
+# Install frontend dependencies
+npm install
+
+# Type-check TypeScript frontend
+npx tsc --noEmit
+
+# Build production frontend bundle (outputs to apps/wallet/dist/)
+npm run build
+
+# Launch native Tauri v2 desktop wallet in development mode
+npm run tauri dev
+
+# Build distributable native desktop installers
+npm run tauri build
+```
+
+*(On Windows PowerShell where execution policy blocks `.ps1` shims, invoke `npm.cmd` and `npx.cmd` instead of `npm` and `npx`.)*
+
+## Rust Backend Tests & Linting
+
+Run from `apps/wallet/src-tauri/`:
+
+```bash
+# Run full unit test suite (vault encryption, HD derivation, ML-DSA-87 signing,
+# stateless verification, mnemonic recovery, encrypted backup, zero-secret-leak checks)
+cargo test
+
+# Enforce zero Clippy warnings across all targets
+cargo clippy --all-targets -- -D warnings
+```
+
+## Tauri IPC Command Surface
+
+| Command | Purpose |
+| --- | --- |
+| `wallet_status` | Public vault status, active network, RPC URL, and public account summaries (never returns secrets) |
+| `create_wallet` | Generates 24-word BIP-39 mnemonic, encrypts vault (`Argon2id` + `AES-256-GCM`), unlocks Account #0 |
+| `recover_wallet` | Restores deterministic ML-DSA-87 accounts `0..N-1` from a 24-word mnemonic |
+| `unlock_wallet` | Decrypts local vault, verifies derived addresses against metadata, loads zeroizing keys |
+| `lock_wallet` | Drops & zeroizes all in-memory master seed and ML-DSA-87 private keys |
+| `add_account` | Derives next deterministic HKDF-SHA384 ML-DSA-87 account index |
+| `set_network` | Switches between `Devnet` (`delv1...`) and `Testnet` (`telv1...`) + custom RPC URL |
+| `export_encrypted_backup` | Exports an `Argon2id` + `AES-256-GCM` `EncryptedKeystore` JSON backup |
+| `preview_transfer` | Fetches live balance/nonce/min-fee from RPC and builds `TransferConfirmationPreview` |
+| `sign_and_send_transfer` | Signs canonical ECBE `Transaction` with ML-DSA-87 in Rust and submits via `POST /api/v1/tx/submit` |
+| `fetch_account_state` | Queries live `/api/v1/status` and `/api/v1/address/{bech32m}` |
+| `request_faucet` | Requests experimental test ELV via `POST /api/v1/faucet` |
