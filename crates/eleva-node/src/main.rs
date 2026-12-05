@@ -1,7 +1,6 @@
 use clap::{Parser, Subcommand};
 use eleva_consensus::{
-    BftStep, ConsensusMessage, TendermintEngine, ValidatorInfo, ValidatorSet,
-    load_finalized_block,
+    ConsensusMessage, TendermintEngine, ValidatorInfo, ValidatorSet, load_finalized_block,
 };
 use eleva_core::{
     DEFAULT_MIN_TX_FEE, GenesisAllocation, GenesisConfig, MAX_BLOCK_BYTES, MAX_BLOCK_TXS,
@@ -16,6 +15,7 @@ use eleva_network::{
     build_blocks_response, load_or_create_identity, spawn_p2p_prioritized,
 };
 use eleva_node::gossip::{consensus_gossip_acceptance, ingest_gossip_transaction};
+use eleva_node::round_timer::{DriverAction, RoundDriver, TimeoutConfig};
 use eleva_node::sync::{BlockSync, SYNC_STATUS_POLL_INTERVAL};
 use eleva_node::testnet::{
     DEFAULT_FAUCET_ALLOCATION_ELV, FAUCET_PASSWORD_ENV, TestnetGenesisFile, TestnetInitParams,
@@ -38,6 +38,10 @@ use tracing::{error, info, warn};
 
 /// Local-only keystore passphrase used exclusively by `elevad devnet` (never for production).
 const DEVNET_ONLY_KEYSTORE_PASSWORD: &str = "eleva-local-devnet-only-not-for-production";
+
+/// How often the validator loop re-checks the peer count while too few peers for a quorum are
+/// connected (rounds are held meanwhile).
+const PEER_GATE_RECHECK: Duration = Duration::from_millis(500);
 
 const DEVNET_VALIDATOR_KEYSTORE: &str = "validator.keystore.json";
 const DEVNET_FAUCET_KEYSTORE: &str = "faucet.keystore.json";
@@ -204,6 +208,8 @@ enum Command {
         reserved_peers: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:8545")]
         rpc_addr: SocketAddr,
+        /// Pause between committing a block and proposing the next one (min 500 ms). Round step
+        /// timeouts are separate: propose 3 s, prevote/precommit 1 s, each +0.5 s per round.
         #[arg(long, default_value_t = 3000)]
         block_time_ms: u64,
         #[arg(long, default_value = "100")]
@@ -855,12 +861,13 @@ async fn run_testnet_validator(
     let bft_mempool = Arc::clone(&mempool);
     let bft_rpc = service.clone();
     let bft_p2p = p2p.clone();
-    let cadence = Duration::from_millis(block_time_ms.max(500));
+    // Round driver: per-step Tendermint timeouts armed on step entry, growing with the round;
+    // `block_time_ms` is the pause between a commit and the next height's proposal.
+    let timeouts = TimeoutConfig::with_commit_wait(Duration::from_millis(block_time_ms.max(500)));
     let mut block_sync = BlockSync::new(genesis.chain_id, store.chain_meta()?.genesis_hash);
 
     let bft_handle = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(cadence);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut driver = RoundDriver::new(timeouts, Instant::now());
         let mut sync_ticker = tokio::time::interval(Duration::from_secs(1));
         sync_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut status_ticker = tokio::time::interval(SYNC_STATUS_POLL_INTERVAL);
@@ -871,6 +878,14 @@ async fn run_testnet_validator(
         let mut rebroadcast_pending = true;
 
         loop {
+            // (Re-)arm the step timer whenever the engine entered a new height, round or step.
+            driver.observe(engine.height(), engine.round(), engine.step(), Instant::now());
+            let is_proposer = engine
+                .validators()
+                .proposer_for(engine.height(), engine.round())
+                .address
+                == engine.local_address();
+            let wakeup = tokio::time::Instant::from_std(driver.next_wakeup(is_proposer));
             tokio::select! {
                 Some(ev) = p2p_events.recv() => {
                     match ev {
@@ -1040,10 +1055,12 @@ async fn run_testnet_validator(
                         let _ = bft_p2p.request_sync(*peer, SyncRequest::GetStatus).await;
                     }
                 }
-                _ = ticker.tick() => {
+                _ = tokio::time::sleep_until(wakeup) => {
                     // Drive Tendermint BFT rounds once quorum-capable peers are connected.
+                    let now = Instant::now();
                     let min_peers = (engine.validators().quorum_threshold() as usize).saturating_sub(1);
                     if bft_p2p.connected_peers_count() < min_peers {
+                        driver.hold_until(now + PEER_GATE_RECHECK);
                         continue;
                     }
                     if rebroadcast_pending {
@@ -1052,10 +1069,14 @@ async fn run_testnet_validator(
                             let _ = bft_p2p.broadcast_consensus(msg).await;
                         }
                     }
-                    let round = engine.round();
-                    if engine.step() == BftStep::Propose
-                        && engine.validators().proposer_for(engine.height(), round).address == engine.local_address()
-                    {
+                    let action = driver.poll(
+                        engine.height(),
+                        engine.round(),
+                        engine.step(),
+                        is_proposer,
+                        now,
+                    );
+                    if let DriverAction::Propose { round } = action {
                         let candidate_txs = bft_store
                             .load_world_state()
                             .ok()
@@ -1074,9 +1095,14 @@ async fn run_testnet_validator(
                             }
                             Err(err) => warn!("BFT start_round failed: {err}"),
                         }
-                    } else if let Ok(outbound) = engine.on_timeout() {
-                        for msg in outbound {
-                            let _ = bft_p2p.broadcast_consensus(msg).await;
+                    } else if action == DriverAction::Timeout {
+                        match engine.on_timeout() {
+                            Ok(outbound) => {
+                                for msg in outbound {
+                                    let _ = bft_p2p.broadcast_consensus(msg).await;
+                                }
+                            }
+                            Err(err) => warn!("BFT timeout handling failed: {err}"),
                         }
                     }
                 }
