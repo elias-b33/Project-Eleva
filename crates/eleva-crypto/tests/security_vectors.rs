@@ -366,7 +366,9 @@ fn reserved_and_unknown_algorithms_and_malformed_lengths_rejected() {
         Err(CryptoError::UnsupportedAlgorithm(0x00))
     );
 
-    // Reserved NIST FIPS 205 algorithm slots (0x02, 0x03) parsed as inactive and rejected for active use
+    // Reserved NIST FIPS 205 algorithm slots (0x02, 0x03) parsed as inactive and rejected when
+    // the opt-in `slh-dsa` feature is disabled.
+    #[cfg(not(feature = "slh-dsa"))]
     for (id, expected_alg) in [
         (0x02u8, SignatureAlgorithm::SlhDsaSha2_256s),
         (0x03u8, SignatureAlgorithm::SlhDsaShake256s),
@@ -605,7 +607,8 @@ fn hd_wallet_bip39_derivation_restore_and_passphrase_isolation() {
     let sig = k0.sign(b"hd-account-0-tx", &ctx).unwrap();
     assert_eq!(k0.public_key().verify(b"hd-account-0-tx", &sig, &ctx), Ok(()));
 
-    // Reserved algorithm rejected in HD derivation; invalid mnemonic rejected
+    // Reserved algorithm rejected in HD derivation when `slh-dsa` is disabled; invalid mnemonic always rejected
+    #[cfg(not(feature = "slh-dsa"))]
     assert_eq!(
         wallet
             .derive_account(0, SignatureAlgorithm::SlhDsaSha2_256s)

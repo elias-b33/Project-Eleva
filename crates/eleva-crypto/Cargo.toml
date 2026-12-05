@@ -5,8 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+slh-dsa = ["dep:fips205"]
+
 [dependencies]
 fips204 = { workspace = true }
+fips205 = { workspace = true, optional = true }
 sha2 = { workspace = true }
 hkdf = { workspace = true }
 argon2 = { workspace = true }

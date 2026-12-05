@@ -12,11 +12,11 @@
 
 | Domain | Implemented Controls (M0–M2) | Proposed / Planned Controls (M3–M6) |
 | :--- | :--- | :--- |
-| **Signatures** | NIST FIPS 204 **ML-DSA-87** (`fips204`) with context separation (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`); ACVP vector tests + differential cross-check against RustCrypto `ml-dsa` | Optional NIST FIPS 205 **SLH-DSA** secondary scheme (M6); future swap to formally verified `libcrux-ml-dsa` |
+| **Signatures** | NIST FIPS 204 **ML-DSA-87** (`fips204 0.5.0`) with context separation (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`, `ELEVA-VOTE-v1:`); ACVP/differential cross-check against RustCrypto `ml-dsa 0.1.2`; opt-in NIST FIPS 205 **SLH-DSA** (`fips205 0.5.0`, `--features slh-dsa`) agility verified end-to-end (M1/M6) | External FIPS 140-3 CMVP audit; optional swap to formally verified `libcrux-ml-dsa` |
 | **Hashing & Addresses** | **SHA-384** domain-separated tagged hashing; Bech32m addresses binding `version` + `alg_id` + pubkey hash | — |
 | **Wallet Key Hygiene** | OS CSPRNG entropy, BIP-39 24-word mnemonic, HKDF-SHA384 derivation, Argon2id (64 MiB) + AES-256-GCM encrypted keystore/vault, `Zeroizing` drop wipe, redacted `Debug`, Tauri v2 Rust-only signing boundary (no private keys in JS/WebView), mandatory confirmation screen & backup verification gate (M1/M5) | Hardware wallet / HSM signing integration (future) |
-| **Accounting & State** | Strict `u64`/`u128` checked math, release `overflow-checks = true`, zero floats, no mint opcode, staged state transition, global supply invariant checked on every block & boot | Property-based `proptest` fuzzing of monetary invariants across random transaction sequences (M6) |
-| **Serialization & Parsing** | Canonical ECBE binary encoding, pre-allocation bounds (`MAX_TX_BYTES`, `MAX_BLOCK_BYTES`, `MAX_MEMO_BYTES`), strict trailing-byte rejection | Structured `cargo-fuzz` harnesses for all decoders & validators (M6) |
+| **Accounting & State** | Strict `u64`/`u128` checked math, release `overflow-checks = true`, zero floats, no mint opcode, staged state transition, global supply invariant checked on every block & boot; `proptest` property-based verification across random transfer sequences (M2/M6) | Formal TLA+ / machine-checked STF proof (future) |
+| **Serialization & Parsing** | Canonical ECBE binary encoding, pre-allocation bounds (`MAX_TX_BYTES`, `MAX_BLOCK_BYTES`, `MAX_MEMO_BYTES`), strict trailing-byte rejection; 6,400+ deterministic adversarial fuzz mutations + 4 `cargo-fuzz` targets under `fuzz/` (M1/M6) | Continuous 24/7 OSS-Fuzz / nightly `libFuzzer` cluster (future) |
 | **Persistence & Recovery** | Crash-safe ACID `redb` atomic commits; cold-restart genesis check, full state-root recomputation & supply conservation verification; simulated abrupt crash & torn `WriteTransaction` rollback test suite (M3) | — |
 | **Mempool & RPC** | Signature-verified DoS-bounded mempool (`max_txs`, `max_bytes`, `max_per_sender`, contiguous nonce queues, >=10% RBF, cumulative balance check); Axum REST/JSON-RPC 2.0/WS with 64 KiB body cap, sliding-window write rate limiter & testnet-only cooldown faucet (M3) | — |
 | **Consensus & Networking** | Single-node dev producer (`elevad devnet`) AND multi-node **Tendermint BFT** (`elevad testnet`) with >2/3 **ML-DSA-87 Quorum Certificates**, verifiable `EquivocationEvidence`, anti-self-equivocation guard, and `libp2p 0.57.1` dual TCP+Noise & QUIC Gossipsub + length-bounded block sync (M4); non-PQ `libp2p` transport caveats explicitly disclosed | Permissionless bonded PoS staking/slashing & persistent disk BFT WAL (post-M4); upstream hybrid PQ `libp2p` transport migration |
@@ -29,6 +29,7 @@
 | Crate | Purpose | Audit / Maturity Note |
 | :--- | :--- | :--- |
 | `fips204` (`0.5.0`) | Primary FIPS 204 ML-DSA-87 implementation | Pure safe Rust, `no_std`, ACVP-tested; **not** FIPS 140-3 CMVP certified |
+| `fips205` (`0.5.0`, optional `--features slh-dsa`) | Secondary FIPS 205 SLH-DSA implementation | Pure safe Rust, `no_std`, hash-based fallback; **not** FIPS 140-3 CMVP certified |
 | `ml-dsa` (`0.1.2`, dev-dep) | Independent differential cross-verification | RustCrypto pure-Rust FIPS 204; **not** independently audited |
 | `sha2` | FIPS 180-4 SHA-384 hashing | Widely deployed RustCrypto crate |
 | `hkdf` | RFC 5869 HKDF-SHA384 key derivation | Widely deployed RustCrypto crate |

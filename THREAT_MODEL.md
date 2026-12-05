@@ -28,7 +28,8 @@ We analyze five adversary classes:
   - **[IMPLEMENTED — M1/M2]**: All wallet keys, transaction signatures, and block proposer signatures use **ML-DSA-87 (NIST FIPS 204, Security Category 5)** — no ECDSA/Ed25519 anywhere in the ledger or consensus state machine.
   - **[IMPLEMENTED — M1/M2]**: All ledger hashes use **SHA-384** (192-bit Grover preimage strength); wallet encryption uses **AES-256-GCM** (128-bit Grover strength); address format embeds `alg_id` for cryptographic agility to **SLH-DSA (FIPS 205)** if lattice assumptions weaken.
   - **[IMPLEMENTED — M4]**: `libp2p 0.57.1` (with `libp2p-quic 0.14.0` patching CVE-2026-61544) dual TCP+Noise & QUIC transport explicitly documented as untrusted for ledger authenticity; every gossiped transaction, BFT proposal, vote, and synced block Quorum Certificate is independently verified with **ML-DSA-87**.
-  - **[PROPOSED / PLANNED — M6 / Future]**: Optional SLH-DSA secondary signature scheme (M6); upstream `libp2p-identity` ML-DSA & hybrid PQ-Noise adoption once standardized.
+  - **[IMPLEMENTED — M6]**: Optional NIST FIPS 205 **SLH-DSA** (`SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s` via `fips205 0.5.0` behind `--features slh-dsa`) proving live hash-based cryptographic agility independent of module-lattice assumptions; `proptest` monetary/codec invariants and 6,400+ structured fuzz mutations + 4 `cargo-fuzz` harnesses under `fuzz/`.
+  - **[PROPOSED / PLANNED — Future]**: Upstream `libp2p-identity` ML-DSA & hybrid PQ-Noise adoption once standardized; external third-party cryptographic and consensus audits.
 - **Residual Risk**: Harvest-now-decrypt-later against P2P metadata if TCP+Noise is used; theoretical future cryptanalytic break in Module-LWE/ML-DSA (mitigated by algorithm agility toward hash-based SLH-DSA).
 
 ### T2. Signature Forgery & Algorithm Substitution

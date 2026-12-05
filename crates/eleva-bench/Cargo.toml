@@ -1,0 +1,29 @@
+[package]
+name = "eleva-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "eleva-bench"
+path = "src/main.rs"
+
+[[bench]]
+name = "crypto_and_core"
+harness = false
+
+[dependencies]
+eleva-crypto = { workspace = true }
+eleva-core = { workspace = true }
+eleva-storage = { workspace = true }
+eleva-consensus = { workspace = true }
+eleva-network = { workspace = true }
+tokio = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }

@@ -10,7 +10,9 @@ members = [
     "crates/eleva-rpc",
     "crates/eleva-node",
     "crates/eleva-cli",
+    "crates/eleva-bench",
 ]
+exclude = ["fuzz", "apps/wallet/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,6 +33,7 @@ eleva-node = { path = "crates/eleva-node" }
 
 # Pinned Post-Quantum & Standard Cryptography
 fips204 = "=0.5.0"
+fips205 = "=0.5.0"
 ml-dsa = "=0.1.2"
 sha2 = "=0.11.3"
 hkdf = "=0.13.0"
@@ -57,6 +60,9 @@ serde_json = "=1.0.154"
 hex = "=0.4.3"
 clap = { version = "=4.6.10", features = ["derive"] }
 tempfile = "=3.27.0"
+proptest = "=1.12.0"
+criterion = "=0.8.2"
+sysinfo = "=0.40.5"
 
 [profile.release]
 # Keep integer overflow checks enabled even in release builds (security > raw speed)

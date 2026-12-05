@@ -17,14 +17,18 @@
 - [SECURITY.md](SECURITY.md) — Security posture, cryptographic inventory, and key-hygiene rules
 - [PROGRESS.md](PROGRESS.md) — Living milestone status, test verification, and real measured benchmarks
 
-## Quick Start (M0–M5)
+## Quick Start (M0–M6)
 ```bash
-# Run full Rust workspace test suite (67 tests) + Tauri wallet backend tests (8 tests)
+# Run full Rust workspace test suite (75 tests), optional SLH-DSA agility tests (3 tests), & Tauri wallet backend tests (8 tests)
 cargo test --workspace
+cargo test --release -p eleva-crypto --features slh-dsa --test slh_dsa_agility
 cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml
 
 # Run the M2 end-to-end demonstration (2 PQ wallets, transfer, verify, reject forged tx, node restart persistence)
 cargo run --release --bin eleva-cli -- demo-m2
+
+# Run the full 8-metric release benchmark suite (ML-DSA-87, 4-node libp2p propagation, TPS, CPU/RSS, redb storage growth)
+cargo run --release --bin eleva-bench
 
 # Start a persistent single-node devnet daemon with REST, JSON-RPC 2.0, WebSocket & testnet faucet on 127.0.0.1:8545
 cargo run --release --bin elevad -- devnet

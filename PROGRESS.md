@@ -5,63 +5,103 @@
 | Milestone | Scope | Status | Verification Summary |
 | :--- | :--- | :--- | :--- |
 | **M0** | Architecture, threat model, protocol spec, repository & Rust `1.100.1` setup | **Completed** | `ARCHITECTURE.md`, `PROTOCOL.md`, `THREAT_MODEL.md`, `SECURITY.md`, `README.md`, pinned `Cargo.toml` + `Cargo.lock` + `rust-toolchain.toml` |
-| **M1** | Post-quantum wallet & ML-DSA-87 transaction signatures (`eleva-crypto`, `eleva-core`, `eleva-cli`) | **Completed** | **12/12** `eleva-crypto` tests passing: NIST SHA-384 CAVP vectors, byte-for-byte differential `fips204 0.5.0` vs RustCrypto `ml-dsa 0.1.2` cross-verification, strict Bech32m, BIP-39+HKDF-SHA384, Argon2id 64MiB + AES-256-GCM keystore & `<REDACTED>` key hygiene |
-| **M2** | Single-node blockchain, ACID `redb` persistence, node restart demo (`eleva-core`, `eleva-storage`, `eleva-consensus`, `eleva-node`, `eleva-cli`) | **Completed** | **33/33** baseline tests passing; live release-mode `eleva-cli demo-m2` passed end-to-end |
-| **M3** | Mempool, Axum JSON-RPC 2.0 / REST / WebSocket API, testnet faucet & crash-recovery hardening (`eleva-mempool`, `eleva-rpc`, `elevad run/devnet`) | **Completed** | **55/55** workspace tests passing (DoS/RBF mempool, torn `WriteTransaction` rollback, live TCP HTTP+WS & RPC cold-restart persistence) |
-| **M4** | Multi-node `libp2p 0.57.1` synchronization, Tendermint BFT consensus (ML-DSA-87 QCs), `elevad testnet` & 4-node Docker Compose testnet | **Completed** | **67/67** workspace tests passing (`clippy --workspace --all-targets -- -D warnings` = 0 warnings): 4-node BFT finality, offline proposer failover, Byzantine equivocation evidence, 2-vs-2 partition safety, real `libp2p` QUIC/TCP Gossipsub & 5th-node block sync, valid Compose spec |
-| **M5** | Tauri v2 desktop wallet (`apps/wallet`) & Next.js dark-themed live block explorer (`apps/explorer`) | **Completed** | Explorer: `tsc` 0 errors, `next build` clean (7 routes, 100% live RPC/WS). Wallet: `tsc` 0 errors, `vite build` clean, Tauri Rust backend `clippy` 0 warnings & **8/8** tests passing |
-| **M6** | Property-based testing, fuzzing, SLH-DSA optional agility, benchmarks & final docs | In Progress | Next milestone |
+| **M1** | Post-quantum wallet & ML-DSA-87 transaction signatures (`eleva-crypto`, `eleva-core`, `eleva-cli`) | **Completed** | **12/12** `eleva-crypto` default tests passing: NIST SHA-384 CAVP vectors, byte-for-byte differential `fips204 0.5.0` vs RustCrypto `ml-dsa 0.1.2` cross-verification, strict Bech32m, BIP-39+HKDF-SHA384, Argon2id 64MiB + AES-256-GCM keystore & `<REDACTED>` key hygiene |
+| **M2** | Single-node blockchain, ACID `redb` persistence, node restart demo (`eleva-core`, `eleva-storage`, `eleva-consensus`, `eleva-node`, `eleva-cli`) | **Completed** | Live release-mode `eleva-cli demo-m2` verified end-to-end (2 PQ wallets -> transfer -> verify -> reject 5 forged/replay attacks -> cold restart persistence) |
+| **M3** | Mempool, Axum JSON-RPC 2.0 / REST / WebSocket API, testnet faucet & crash-recovery hardening (`eleva-mempool`, `eleva-rpc`, `elevad run/devnet`) | **Completed** | DoS/RBF mempool (**10/10**), torn `WriteTransaction` crash rollback (**11/11**), live TCP HTTP + RFC 6455 WebSocket + rate-limited faucet (**8/8**) & RPC cold-restart persistence |
+| **M4** | Multi-node `libp2p 0.57.1` synchronization, Tendermint BFT consensus (ML-DSA-87 QCs), `elevad testnet` & 4-node Docker Compose testnet | **Completed** | 4-node BFT finality, offline proposer failover, Byzantine equivocation evidence, 2-vs-2 partition safety (**9/9**); real localhost `libp2p` QUIC/TCP Gossipsub & 5th-node block sync (**6/6**); validated `docker/docker-compose.yml` |
+| **M5** | Tauri v2 desktop wallet (`apps/wallet`) & Next.js 16 dark-themed live block explorer (`apps/explorer`) | **Completed** | Explorer: `tsc` 0 errors, `next build` clean (7 routes, 100% live RPC/WS). Wallet: `tsc` 0 errors, `vite build` clean, Tauri Rust backend `clippy` 0 warnings & **8/8** vault/signing/no-leak tests passing |
+| **M6** | Property-based testing (`proptest`), structured fuzzing (`fuzz/` + 6,400+ corpus mutations), optional NIST FIPS 205 SLH-DSA agility (`fips205 0.5.0`), Criterion & 8-metric system benchmarks (`eleva-bench`) | **Completed** | **75** default workspace tests + **3** `--features slh-dsa` tests + **8** Tauri wallet tests = **86/86** Rust tests passing (`0` clippy warnings); all 8 real benchmarks measured in release mode |
 
 ---
 
-## Verification Matrix (M0–M4)
+## Verification Matrix (Complete M0–M6)
 
-Command run on `rustc 1.100.1 (x86_64-pc-windows-msvc)`:
-- `cargo clippy --workspace --all-targets -- -D warnings`: **PASSED (0 warnings across 9 crates)**
-- `cargo test --workspace`: **67 passed, 0 failed, 0 ignored**
-  - `eleva-crypto` (`tests/security_vectors.rs`): **12 passed**
-  - `eleva-core` (`tests/security_invariants.rs`): **9 passed**
-  - `eleva-storage` (unit + `persistence.rs` + `crash_recovery.rs`): **11 passed**
-  - `eleva-consensus` (`single_node.rs` + `tendermint_bft.rs`): **9 passed** (3 single-node + 6 Tendermint BFT safety/liveness/equivocation/partition)
-  - `eleva-mempool` (`tests/mempool_tests.rs`): **10 passed**
-  - `eleva-network` (unit + `tests/p2p_sync.rs`): **6 passed** (3 protocol codec unit + 3 real multi-node localhost TCP+Noise/QUIC Gossipsub & sync)
-  - `eleva-rpc` (`tests/rpc_api.rs`): **8 passed**
-  - `eleva-node` (`node_lifecycle.rs` + `rpc_restart.rs`): **2 passed**
+Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASSED (0 warnings across 10 crates)**
+- `cargo clippy --no-deps -p eleva-crypto --features slh-dsa --all-targets -- -D warnings`: **PASSED (0 warnings)**
+- `cargo clippy --manifest-path apps/wallet/src-tauri/Cargo.toml --all-targets -- -D warnings`: **PASSED (0 warnings)**
+- `cargo test --workspace`: **75 passed, 0 failed, 0 ignored**
+  - `eleva-crypto` (`security_vectors.rs`): **12 passed**
+  - `eleva-core` (`security_invariants.rs` 9 + `property_invariants.rs` 4 + `fuzz_corpus_regression.rs` 4): **17 passed** (includes 256-case `proptest` suites + 6,400+ structured adversarial fuzz mutations)
+  - `eleva-storage` (unit 2 + `persistence.rs` 6 + `crash_recovery.rs` 3): **11 passed**
+  - `eleva-consensus` (`single_node.rs` 3 + `tendermint_bft.rs` 6): **9 passed**
+  - `eleva-mempool` (`mempool_tests.rs`): **10 passed**
+  - `eleva-network` (unit 3 + `p2p_sync.rs` 3): **6 passed**
+  - `eleva-rpc` (`rpc_api.rs`): **8 passed**
+  - `eleva-node` (`node_lifecycle.rs` 1 + `rpc_restart.rs` 1): **2 passed**
+- `cargo test --release -p eleva-crypto --features slh-dsa --test slh_dsa_agility`: **3 passed, 0 failed** (NIST FIPS 205 `SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s`)
+- `cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml`: **8 passed, 0 failed**
+- `cargo bench -p eleva-bench --bench crypto_and_core -- --test`: **PASSED (7 Criterion benchmark groups)**
+- `apps/explorer`: `npx.cmd tsc --noEmit` (**0 errors**) + `npm.cmd run build` (Next.js 16.5.0 **clean**)
+- `apps/wallet`: `npx.cmd tsc --noEmit` (**0 errors**) + `npm.cmd run build` (Vite 8.4.1 **clean**)
 - `docker compose -f docker/docker-compose.yml config -q`: **PASSED**
-- `cargo run --release --bin eleva-cli -- demo-m2`: **PASSED (exit code 0)**
 
 ---
 
-## Measured Benchmarks (Actual Recorded Runs Only)
+## Measured Benchmarks (Actual Recorded Runs Only — Zero Estimates)
 
-> **Environment**: Windows x86_64 (`rustc 1.100.1`, `--release` with `overflow-checks = true`, `lto = "thin"`, `codegen-units = 1`). Single-run telemetry captured during `eleva-cli demo-m2` on 2026-12-05 (full statistical `criterion` + multi-node system benchmarks will be added in M6).
+> **Hardware & Build**: AMD Ryzen 7 7800X3D (8 physical / 16 logical cores, `x86_64`), 15.19 GiB RAM, Windows 11 Home, `rustc 1.100.1 (20ddd0171 2026-11-25)`, `--release` (`lto = "thin"`, `codegen-units = 1`, `overflow-checks = true`). Captured via `cargo run --release --bin eleva-bench` and `cargo test --release -p eleva-crypto --features slh-dsa --test slh_dsa_agility -- --nocapture` on 2026-12-05.
 
-| Metric | Actual Measured Value | Notes |
-| :--- | :--- | :--- |
-| **ML-DSA-87 HD Wallet Keygen** (BIP-39 + HKDF-SHA384 + FIPS 204 KeyGen) | `1.18 ms` – `1.59 ms` | 2 independent wallets generated (`Alice`, `Bob`) |
-| **ML-DSA-87 Hedged Transaction Sign** (`ELEVA-TX-v1:<chain_id>`) | `0.44 ms` | `fips204 0.5.0` pure safe Rust |
-| **ML-DSA-87 Transaction Verify** (full `verify_stateless`) | `0.28 ms` | Includes ECBE size check, SHA-384 address binding & FIPS 204 verify |
-| **ML-DSA-87 Public Key / Secret Key / Signature Sizes** | `2,592 B` / `4,896 B` / `4,627 B` | Exact NIST FIPS 204 constants |
-| **Canonical Signed Transaction Size** (ECBE, 38-byte memo) | `7,372 bytes` | ~7.20 KiB per ML-DSA-87 transfer |
-| **Canonical Block Size** (1 tx + ML-DSA-87 signed header) | `14,819 bytes` | ~14.47 KiB |
-| **Cold Restart + Argon2id (64 MiB) Unlock + Full Integrity Audit** | `71.87 ms` | Reopens `redb`, unlocks validator keystore, checks genesis hash, tip sig, full SHA-384 `state_root` & supply invariant |
+### 1 & 2. Signature Generation & Verification (ML-DSA-87 & Optional SLH-DSA)
+| Operation | Samples | Min (ms) | Mean (ms) | Median p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **ML-DSA-87 KeyGen** (`KeyPair::generate`) | 50 | 0.345 | 0.419 | 0.390 | 0.580 | 0.620 | 2,386.1 |
+| **ML-DSA-87 Hedged Sign** (`KeyPair::sign`) | 100 | 0.369 | 1.001 | 0.828 | 2.180 | 2.862 | 999.4 |
+| **ML-DSA-87 Raw Verify** (`PublicKey::verify`) | 200 | 0.220 | 0.336 | 0.251 | 0.605 | 1.325 | 2,975.3 |
+| **Full Stateless Tx Verify** (`Transaction::verify_stateless`) | 200 | 0.254 | 0.324 | 0.282 | 0.446 | 0.517 | 3,086.6 |
+| **SLH-DSA-SHA2-256s** (`--features slh-dsa`, single release op) | 1 | — | KeyGen `28.84` / Sign `472.12` / Verify `0.61` | — | — | — | Emergency/cold-vault fallback |
+| **SLH-DSA-SHAKE-256s** (`--features slh-dsa`, single release op) | 1 | — | KeyGen `177.01` / Sign `2,054.89` / Verify `2.61` | — | — | — | Emergency/cold-vault fallback |
+
+### 3. Exact Canonical ECBE Sizes
+| Artifact | Exact Bytes | KiB |
+| :--- | ---: | ---: |
+| ML-DSA-87 Public Key / Secret Key / Signature | `2,592 B` / `4,896 B` / `4,627 B` | `2.53` / `4.78` / `4.52 KiB` |
+| SLH-DSA-256s Public Key / Secret Key / Signature (`--features slh-dsa`) | `64 B` / `128 B` / `29,792 B` | `0.06` / `0.13` / `29.09 KiB` |
+| Signed ML-DSA-87 `Transaction` (0 B / 32 B / 128 B memo) | `7,334 B` / `7,366 B` / `7,462 B` | `7.16` / `7.19` / `7.29 KiB` |
+| Signed `Block` (0 / 1 / 10 / 50 txs, 0 B memo) | `7,447 B` / `14,781 B` / `80,787 B` / `374,147 B` | `7.27` / `14.43` / `78.89` / `365.38 KiB` |
+
+### 4. Block Propagation Latency (4-Node Localhost `libp2p 0.57.1` Mesh)
+- **Workload**: 5 real signed ML-DSA-87 blocks × 5 real ML-DSA-87 transactions (`44,117 B` block ECBE / `48,806 B` `Proposal` wire frame) broadcast over `/eleva/v1/consensus` (TCP+Noise+Yamux) to 3 peers.
+- **Measured All-3-Peers Latency**: min **`1.133 ms`** | median **`1.211 ms`** | mean **`1.288 ms`** | max **`1.470 ms`**.
+
+### 5. Transactions Per Second (200 Real ML-DSA-87 Txs, 4 Blocks × 50 Txs)
+| Pipeline Scope | Wall Time (ms) | Measured TPS |
+| :--- | ---: | ---: |
+| **Full Pipeline** (`produce_block` + independent `validate_and_apply_block` + atomic ACID `redb` commit) | `219.52 ms` | **`911.09 tx/s`** |
+| **Verification + Commit Only** (`validate_and_apply_block` + atomic ACID `redb` commit) | `125.25 ms` | **`1,596.79 tx/s`** |
+| *Stage Breakdown*: `produce_block` `94.27 ms` / `validate_and_apply_block` `81.55 ms` / `redb::commit_block` `43.70 ms` | — | — |
+
+### 6 & 7. Process CPU Consumption & Memory Usage (`sysinfo 0.40.5`)
+- **CPU Consumption**: Baseline idle `5.88%` (single-core scale); sustained 200-tx burst mean **`94.44%`** single-core (`5.90%` of 16 logical threads), peak **`100.00%`** single-core (`6.25%` total).
+- **Memory Usage (RSS)**: Baseline **`12.79 MiB`** → Post-crypto microbench **`13.92 MiB`** → Active 4-node `libp2p` mesh **`20.10 MiB`** → 200-tx burst **`27.27 MiB`** → Peak RSS **`27.96 MiB`**.
+
+### 8. Persistent Storage Growth (`ledger.redb` on Disk, 100 Blocks / 500 Real ML-DSA-87 Txs)
+| Checkpoint | Committed Txs | On-Disk `ledger.redb` | Cumulative Raw ECBE Blocks |
+| :--- | ---: | ---: | ---: |
+| Block 0 (Genesis) | 0 | `73,728 B` (`0.070 MiB`) | `228 B` |
+| Block 10 | 50 | `1,609,728 B` (`1.535 MiB`) | `441,398 B` |
+| Block 50 | 250 | `6,426,624 B` (`6.129 MiB`) | `2,206,078 B` |
+| Block 100 | 500 | `12,849,152 B` (`12.254 MiB`) | `4,411,928 B` |
+
+- **Net On-Disk Growth**: **`25,550.8 B/tx`** (`24.95 KiB/tx`) | **`127,754.2 B/block`** (`124.76 KiB/block`, 5 txs/block) | **`2.91×`** amplification over raw ECBE (includes `redb` B-tree pages + `tx_index` + `account_tx_history` + `accounts`).
 
 ---
 
 ## Changelog
 
+### 2026-12-05 — Milestone M6 Completed & Pushed
+- Added optional **NIST FIPS 205 SLH-DSA** secondary signature agility (`fips205 0.5.0`, `--features slh-dsa`) supporting `SLH-DSA-SHA2-256s` (`0x02`) and `SLH-DSA-SHAKE-256s` (`0x03`) across keygen, signing, verification, Bech32m addresses, HD derivation, and Argon2id+AES-256-GCM keystores.
+- Added `proptest 1.12.0` property-based suites (`property_invariants.rs`), 6,400+ stable-Rust structured fuzz mutations (`fuzz_corpus_regression.rs`), and 4 standalone `cargo-fuzz` targets under `fuzz/`.
+- Added `eleva-bench` (`criterion 0.8.2` + `sysinfo 0.40.5` 8-metric system benchmark runner) and recorded actual release-mode measured numbers across all 8 required benchmark categories.
+
 ### 2026-12-05 — Milestone M5 Completed & Pushed
-- Built `apps/explorer` (Next.js 16.5.0 + React 19 + TypeScript 5.9 + Tailwind CSS v4): dark-themed live explorer backed strictly by `eleva-rpc` REST & WebSocket `/ws`, pure `BigInt` atomic formatting, unified search, blocks/txs/address/mempool views, optional devnet/testnet faucet integration, and zero fabricated stats (`tsc` = 0 errors, `next build` = clean).
-- Built `apps/wallet` (Tauri v2.13.0 Rust backend + React 19/Vite/TypeScript dark UI): Rust-only ML-DSA-87 signing & Argon2id+AES-256-GCM vault isolation, multi-account HKDF-SHA384 derivation, 24-word BIP-39 creation/verification/recovery, mandatory transaction confirmation screen, encrypted backup export, live balance/history verification, network selector, and faucet (`clippy` = 0 warnings, **8/8** Rust vault tests passing, `tsc` + `vite build` clean).
+- Built `apps/explorer` (Next.js 16.5.0 dark live explorer) and `apps/wallet` (Tauri v2.13.0 Rust-isolated desktop wallet).
 
 ### 2026-12-05 — Milestone M4 Completed & Pushed
-- Implemented **Tendermint BFT** (`eleva-consensus/src/bft.rs`) with deterministic round-robin proposers, >2/3 **ML-DSA-87 Quorum Certificates**, cryptographic `EquivocationEvidence`, anti-self-equivocation guard, locked/valid polka rules, and 6 adversarial 4-node fault-tolerance tests (normal finality, offline proposer failover, Byzantine equivocation, 2-vs-2 partition safety, out-of-order gossip).
-- Implemented `eleva-network` (`libp2p 0.57.1` dual TCP+Noise+Yamux & QUIC `0.14.0`, SHA-384 Gossipsub `/eleva/v1/txs` & `/eleva/v1/consensus`, length-bounded `/eleva/v1/sync/1.0.0`, explicit non-PQ transport disclosure) verified across 3 real multi-node localhost integration tests.
-- Extended `eleva-rpc` (`RpcService::new_bft` + P2P tx broadcast hook + live `active_peers` handle) and `elevad testnet` matching `docker/Dockerfile` & `docker/docker-compose.yml` (4-node reproducible BFT testnet).
-- All **67/67** workspace tests and `clippy -- -D warnings` pass cleanly.
+- Implemented Tendermint BFT (`eleva-consensus`), `libp2p 0.57.1` P2P (`eleva-network`), `elevad testnet`, and 4-node Docker Compose testnet (`docker/`).
 
 ### 2026-12-05 — Milestone M3 Completed & Pushed
-- Added `eleva-mempool`, `eleva-rpc`, `elevad run` / `elevad devnet`, and `eleva-storage` crash-recovery tests (**55/55** passing).
+- Implemented `eleva-mempool`, `eleva-rpc` (REST, JSON-RPC 2.0, WebSocket, faucet), `elevad run/devnet`, and crash-recovery tests.
 
 ### 2026-12-05 — Milestones M0, M1 & M2 Completed & Pushed
-- Installed pinned Rust `1.100.1`, authored specs, implemented `eleva-crypto`, `eleva-core`, `eleva-storage`, `eleva-consensus`, `eleva-node`, `eleva-cli`, and verified **33/33** baseline tests + live release `demo-m2`.
+- Initialized GitHub repo (`elias-b33/Project-Eleva`), authored specifications, implemented `eleva-crypto`, `eleva-core`, `eleva-storage`, `eleva-consensus`, `eleva-node`, `eleva-cli`, and verified live release `demo-m2`.

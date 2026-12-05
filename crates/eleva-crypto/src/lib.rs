@@ -1,7 +1,9 @@
 //! Project Eleva (`ELV`) — Post-Quantum Cryptographic Primitives & Keystore.
 //!
 //! Standards implemented:
-//! - **NIST FIPS 204** (`ML-DSA-87`): Digital signatures with domain-separation context strings.
+//! - **NIST FIPS 204** (`ML-DSA-87`): Primary digital signatures with domain-separation context strings.
+//! - **NIST FIPS 205** (`SLH-DSA-SHA2-256s` / `SLH-DSA-SHAKE-256s`, opt-in `--features slh-dsa`):
+//!   Stateless hash-based secondary signature schemes for cryptographic agility.
 //! - **NIST FIPS 180-4** (`SHA-384`): Cryptographic hashing and binary Merkle trees.
 //! - **BIP-350** (`Bech32m`): Cryptographically agile account addresses.
 //! - **BIP-39 + RFC 5869** (`HKDF-SHA384`): Deterministic post-quantum HD key derivation.
@@ -24,6 +26,11 @@ pub use signature::{
     KeyPair, MAX_FIPS204_CONTEXT_LEN, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN, ML_DSA_87_SK_LEN,
     PublicKey, SecretKey, Signature, SignatureAlgorithm, block_signing_context, tx_signing_context,
     vote_signing_context,
+};
+#[cfg(feature = "slh-dsa")]
+pub use signature::{
+    SLH_DSA_SHA2_256S_PK_LEN, SLH_DSA_SHA2_256S_SIG_LEN, SLH_DSA_SHA2_256S_SK_LEN,
+    SLH_DSA_SHAKE_256S_PK_LEN, SLH_DSA_SHAKE_256S_SIG_LEN, SLH_DSA_SHAKE_256S_SK_LEN,
 };
 pub use wallet::{
     DEFAULT_ARGON2_M_COST_KIB, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, EncryptedKeystore,

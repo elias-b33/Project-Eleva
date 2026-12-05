@@ -1,0 +1,43 @@
+[package]
+name = "eleva-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+eleva-crypto = { path = "../crates/eleva-crypto" }
+eleva-core = { path = "../crates/eleva-core" }
+eleva-consensus = { path = "../crates/eleva-consensus" }
+eleva-network = { path = "../crates/eleva-network" }
+
+[[bin]]
+name = "fuzz_tx_decode"
+path = "fuzz_targets/fuzz_tx_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_block_decode"
+path = "fuzz_targets/fuzz_block_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_consensus_msg"
+path = "fuzz_targets/fuzz_consensus_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_address_bech32m"
+path = "fuzz_targets/fuzz_address_bech32m.rs"
+test = false
+doc = false
+bench = false
