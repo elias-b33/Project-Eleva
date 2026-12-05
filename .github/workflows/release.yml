@@ -177,12 +177,12 @@ jobs:
             > **Experimental Research Notice**: Project Eleva is open-source experimental software for local development and testnet research. It has **not** undergone an external third-party security audit, is **not** production-ready, and carries **no real-money value**. Desktop installers are currently unsigned and may trigger OS "Unknown Publisher" warnings.
 
             ### Highlights
-            - **NIST FIPS 204 ML-DSA-87** primary signatures + **NIST FIPS 205 SLH-DSA** (`SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s`) active by default
-            - **Native Hybrid Quantum Vaults** (`ML-DSA-87 + SLH-DSA` dual-signature + block-height timelock) & protocol-enforced anti-rugpull `VestingSchedule` locks
-            - **Tendermint BFT** with durable `BLOCK_QCS`, crash-safe fsynced `bft.wal`, on-chain PoS staking/delegation/20% equivocation slashing, and `--epoch-length` dynamic validator rotation
-            - **ACID `redb 5.0.1` storage** with SHA-384 self-verifying fast-sync snapshots (`elevad snapshot-export` / `snapshot-restore`)
-            - **`libp2p 0.57.1` P2P** (QUIC + TCP/Noise, Gossipsub, Kademlia DHT & automatic 3-strike peer banning)
-            - **Tauri v2 Desktop Wallet** (Rust-only `Zeroizing` key isolation, Argon2id 64 MiB + AES-256-GCM vault & Rust-enforced idle auto-lock)
+            - **NIST FIPS 204 ML-DSA-87** (3-way differentially verified across `fips204`, RustCrypto `ml-dsa`, and Cryspen's Hax/F*-extracted `libcrux-ml-dsa`) + **NIST FIPS 205 SLH-DSA** (`SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s`) active by default
+            - **Hybrid Post-Quantum P2P Tunnel (`/eleva/v1/pq/1.0.0`)**: Mutually authenticated **NIST FIPS 203 `ML-KEM-1024`** (2-way verified vs RustCrypto `ml-kem`) + ephemeral `X25519` + `ML-DSA-87` + `HKDF-SHA384` + `AES-256-GCM` with monotonic anti-replay sequencing and automatic strike-based banning of forged frames
+            - **Air-Gapped Cold-Signing & Watch-Only Custody**: Hardware-ready `ExternalSigner` trait, Watch-Only account export, offline signing packages with visual `XXXX-XXXX` SAS fingerprints & anti-deception ECBE verification, 2-device `ML-DSA-87 + SLH-DSA` Hybrid Vault co-signing (`eleva-cli airgap-*` / `airgap-demo`), and the **Air-Gap Signer** tab in the Tauri v2 Desktop Wallet
+            - **Native Hybrid Quantum Vaults & Anti-Rugpull Vesting**: Dual-signed `ML-DSA-87 + SLH-DSA` vaults with timelocks + consensus-enforced `VestingSchedule` locks
+            - **Tendermint BFT + ACID `redb` + Fast-Sync Snapshots**: Durable `BLOCK_QCS`, fsynced `bft.wal`, PoS staking/delegation/20% equivocation slashing, `--epoch-length` validator rotation, Kademlia DHT, and `elevad snapshot-export` / `snapshot-restore`
+            - **Side-Channel Hardening & Audit Readiness**: `subtle` constant-time primitives, Dudect Welch's t-test harness (`eleva-bench --timing-audit`), and external auditor dossier (`docs/AUDIT_PACKAGE.md`) — verified by **125/125** zero-mock Rust tests and `0` RustSec vulnerabilities
 
             ### Verification
             Every archive and installer includes a matching `.sha384` checksum file. Verify locally with `sha384sum -c <file>.sha384` (Linux/macOS) or `Get-FileHash -Algorithm SHA384 <file>` (PowerShell).

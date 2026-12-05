@@ -1095,7 +1095,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "eleva-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "eleva-consensus",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "eleva-consensus",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-consensus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eleva-core",
  "eleva-crypto",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eleva-consensus",
  "eleva-crypto",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-mempool"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eleva-core",
  "eleva-crypto",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-network"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eleva-consensus",
  "eleva-core",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "eleva-consensus",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-rpc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "eleva-consensus",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "eleva-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eleva-core",
  "eleva-crypto",
