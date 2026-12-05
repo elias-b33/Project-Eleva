@@ -1,0 +1,139 @@
+name: Project Eleva Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-node-binaries:
+    name: Build elevad & eleva-cli (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: eleva-linux-x86_64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: eleva-windows-x86_64.zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: eleva-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux native deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin elevad --bin eleva-cli
+
+      - name: Package Unix archive & SHA-384 checksum
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/elevad target/${{ matrix.target }}/release/eleva-cli dist/
+          cp README.md SECURITY.md LICENSE-MIT dist/
+          tar -czf ${{ matrix.archive }} -C dist .
+          sha384sum ${{ matrix.archive }} > ${{ matrix.archive }}.sha384
+
+      - name: Package Windows archive & SHA-384 checksum
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\${{ matrix.target }}\release\elevad.exe dist\
+          Copy-Item target\${{ matrix.target }}\release\eleva-cli.exe dist\
+          Copy-Item README.md, SECURITY.md, LICENSE-MIT dist\
+          Compress-Archive -Path dist\* -DestinationPath ${{ matrix.archive }} -Force
+          $hash = (Get-FileHash -Algorithm SHA384 ${{ matrix.archive }}).Hash.ToLower()
+          "$hash  ${{ matrix.archive }}" | Out-File -Encoding ascii ${{ matrix.archive }}.sha384
+
+      - name: Upload node release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-${{ matrix.target }}
+          path: |
+            ${{ matrix.archive }}
+            ${{ matrix.archive }}.sha384
+
+  build-desktop-wallet:
+    name: Build Tauri v2 Desktop Wallet (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Install frontend dependencies
+        working-directory: apps/wallet
+        run: npm ci
+
+      - name: Build Tauri v2 wallet bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/wallet
+          tagName: ${{ github.ref_name }}
+          releaseName: "Project Eleva ${{ github.ref_name }} (Experimental Testnet)"
+          releaseBody: |
+            Experimental post-quantum Layer 1 release (NIST FIPS 204 ML-DSA-87 + SHA-384).
+            **Not production-ready. Experimental testnet software only — zero real-money value.**
+          releaseDraft: true
+          prerelease: true
+
+  publish-node-artifacts:
+    name: Attach Node Binaries to GitHub Release
+    needs: [build-node-binaries]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all node artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: node-*
+          merge-multiple: true
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: true
+          files: artifacts/*
