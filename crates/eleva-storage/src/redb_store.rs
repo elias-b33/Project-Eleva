@@ -168,6 +168,38 @@ fn read_world_state_from_txn(
     })
 }
 
+/// Refuses to persist world state that carries data the account-only storage schema would
+/// silently drop (vesting locks, quantum vaults, staking/validator records, a non-default staking
+/// configuration). Committing such a state would make the reloaded state (and its state root)
+/// diverge from the committed one after a restart.
+fn ensure_state_persistable(state: &WorldState) -> Result<(), StorageError> {
+    let defaults = WorldState::default();
+    let mut unpersistable = Vec::new();
+    if !state.vesting_schedules.is_empty() {
+        unpersistable.push("vesting schedules");
+    }
+    if !state.hybrid_vaults.is_empty() {
+        unpersistable.push("hybrid quantum vaults");
+    }
+    if !state.staking.validators.is_empty() {
+        unpersistable.push("PoS validator stakes");
+    }
+    if !state.staking.unbondings.is_empty() {
+        unpersistable.push("PoS unbonding entries");
+    }
+    if !state.staking.processed_evidence.is_empty() {
+        unpersistable.push("processed slashing evidence");
+    }
+    if state.staking.config != defaults.staking.config {
+        unpersistable.push("a non-default staking configuration");
+    }
+    if unpersistable.is_empty() {
+        Ok(())
+    } else {
+        Err(StorageError::UnpersistableState(unpersistable.join(", ")))
+    }
+}
+
 /// Embedded ACID ledger store backed by `redb` 5.0.1.
 pub struct RedbLedgerStore {
     db: Database,
@@ -427,6 +459,7 @@ impl LedgerStore for RedbLedgerStore {
         genesis_state
             .verify_supply_invariant()
             .map_err(StorageError::SupplyInvariantFailed)?;
+        ensure_state_persistable(genesis_state)?;
 
         let genesis_hash = genesis_block.hash()?;
         let block_bytes = genesis_block.encode_canonical()?;
@@ -544,6 +577,7 @@ impl RedbLedgerStore {
         new_state
             .verify_supply_invariant()
             .map_err(StorageError::SupplyInvariantFailed)?;
+        ensure_state_persistable(new_state)?;
 
         let block_hash = block.hash()?;
         let block_bytes = block.encode_canonical()?;
