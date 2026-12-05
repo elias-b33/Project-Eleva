@@ -87,6 +87,14 @@ export const walletApi = {
     return invokeBackend<WalletStatus>("lock_wallet");
   },
 
+  setAutoLockTimeout(secs: number): Promise<WalletStatus> {
+    return invokeBackend<WalletStatus>("set_auto_lock_timeout", { secs });
+  },
+
+  touchWalletActivity(): Promise<WalletStatus> {
+    return invokeBackend<WalletStatus>("touch_wallet_activity");
+  },
+
   addAccount(label?: string): Promise<PublicAccountInfo[]> {
     return invokeBackend<PublicAccountInfo[]>("add_account", {
       label: label?.trim() ? label.trim() : null,
@@ -162,4 +170,39 @@ export function truncateMiddle(value: string, head = 12, tail = 10): string {
     return value;
   }
   return `${value.slice(0, head)}…${value.slice(-tail)}`;
+}
+
+export function formatAutoLockShort(secs: number): string {
+  if (secs % 60 === 0 && secs >= 60) {
+    return `${secs / 60}m`;
+  }
+  if (secs < 60) {
+    return `${secs}s`;
+  }
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m ${rem}s`;
+}
+
+export function formatAutoLockLong(secs: number): string {
+  if (secs % 60 === 0 && secs >= 60) {
+    const mins = secs / 60;
+    return `${mins} min`;
+  }
+  if (secs < 60) {
+    return `${secs} sec`;
+  }
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m ${rem}s`;
+}
+
+export function formatIdleRemaining(secs: number): string {
+  const clamped = Math.max(0, Math.floor(secs));
+  if (clamped < 60) {
+    return `${clamped}s`;
+  }
+  const mins = Math.floor(clamped / 60);
+  const rem = clamped % 60;
+  return `${mins}m ${String(rem).padStart(2, "0")}s`;
 }

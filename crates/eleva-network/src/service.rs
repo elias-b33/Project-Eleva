@@ -10,9 +10,10 @@ use eleva_core::{CanonicalCodec, Transaction};
 use futures_util::StreamExt;
 use libp2p::gossipsub::{self, IdentTopic, TopicHash};
 use libp2p::identify;
+use libp2p::kad;
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, ResponseChannel};
-use libp2p::swarm::SwarmEvent;
+use libp2p::swarm::{ListenError, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -26,6 +27,9 @@ use tracing::{debug, info, trace, warn};
 /// Default maximum unique peers permitted simultaneously.
 pub const DEFAULT_MAX_PEERS: usize = 50;
 
+/// Default number of protocol or signature misbehavior strikes before a peer is banned.
+pub const DEFAULT_MAX_PEER_STRIKES: u32 = 3;
+
 /// Capacity of the inbound command channel from local node code to the Swarm loop.
 const COMMAND_CHANNEL_CAPACITY: usize = 1024;
 
@@ -34,6 +38,9 @@ const EVENT_CHANNEL_CAPACITY: usize = 4096;
 
 /// Maximum peer listen addresses stored per `identify` message (anti-memory-spam bound).
 const MAX_IDENTIFY_ADDRS_PER_PEER: usize = 8;
+
+/// Soft cap on disconnected peers retained in the strike table (anti-Sybil memory bound).
+const MAX_TRACKED_STRIKE_PEERS: usize = 4096;
 
 /// Bootnode reconnect cadence when a node has configured bootnodes and zero peers.
 const BOOTNODE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -45,17 +52,26 @@ pub struct P2pConfig {
     pub bootnodes: Vec<Multiaddr>,
     pub chain_id: u64,
     pub max_peers: usize,
+    pub max_peer_strikes: u32,
 }
 
 impl P2pConfig {
-    /// Creates a new configuration for `chain_id` with [`DEFAULT_MAX_PEERS`].
+    /// Creates a new configuration for `chain_id` with [`DEFAULT_MAX_PEERS`] and
+    /// [`DEFAULT_MAX_PEER_STRIKES`].
     pub fn new(chain_id: u64, listen_addrs: Vec<Multiaddr>, bootnodes: Vec<Multiaddr>) -> Self {
         Self {
             listen_addrs,
             bootnodes,
             chain_id,
             max_peers: DEFAULT_MAX_PEERS,
+            max_peer_strikes: DEFAULT_MAX_PEER_STRIKES,
         }
+    }
+
+    /// Overrides the maximum misbehavior strikes permitted before banning a peer.
+    pub const fn with_max_peer_strikes(mut self, max_peer_strikes: u32) -> Self {
+        self.max_peer_strikes = max_peer_strikes;
+        self
     }
 }
 
@@ -66,6 +82,7 @@ impl Default for P2pConfig {
             bootnodes: Vec::new(),
             chain_id: eleva_crypto::Network::Testnet.chain_id(),
             max_peers: DEFAULT_MAX_PEERS,
+            max_peer_strikes: DEFAULT_MAX_PEER_STRIKES,
         }
     }
 }
@@ -84,6 +101,11 @@ pub enum P2pCommand {
         channel: ResponseChannel<SyncResponse>,
         response: SyncResponse,
     },
+    ReportPeerMisbehavior {
+        peer: PeerId,
+        reason: String,
+    },
+    UnbanPeer(PeerId),
     Shutdown,
 }
 
@@ -93,6 +115,10 @@ pub enum P2pEvent {
     ListeningOn(Multiaddr),
     PeerConnected(PeerId),
     PeerDisconnected(PeerId),
+    PeerBanned {
+        peer: PeerId,
+        reason: String,
+    },
     GossipTransaction {
         from: PeerId,
         tx: Transaction,
@@ -118,6 +144,9 @@ pub struct P2pHandle {
     local_peer_id: PeerId,
     active_peers: Arc<AtomicUsize>,
     gossip_ready_peers: Arc<AtomicUsize>,
+    banned_peers: Arc<AtomicUsize>,
+    kademlia_routing_peers: Arc<AtomicUsize>,
+    denied_connections: Arc<AtomicUsize>,
     cmd_tx: mpsc::Sender<P2pCommand>,
 }
 
@@ -139,6 +168,21 @@ impl P2pHandle {
     /// (`/eleva/v1/txs` and `/eleva/v1/consensus`).
     pub fn gossip_ready_peers_count(&self) -> usize {
         self.gossip_ready_peers.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of peers currently banned in the Swarm `block_list`.
+    pub fn banned_peers_count(&self) -> usize {
+        self.banned_peers.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of peers currently indexed in the Kademlia DHT routing table.
+    pub fn kademlia_routing_peers_count(&self) -> usize {
+        self.kademlia_routing_peers.load(Ordering::Relaxed)
+    }
+
+    /// Returns the cumulative number of inbound connections actively denied by `block_list`.
+    pub fn denied_connections_count(&self) -> usize {
+        self.denied_connections.load(Ordering::Relaxed)
     }
 
     /// Returns the shared atomic peer counter (directly compatible with `RpcService::active_peers_handle`).
@@ -182,6 +226,26 @@ impl P2pHandle {
             .await
     }
 
+    /// Records a misbehavior strike against `peer` (e.g., invalid ML-DSA-87 signature or
+    /// equivocating payload). Once strikes reach `max_peer_strikes`, the peer is banned in
+    /// `block_list`, removed from Kademlia routing, and immediately disconnected.
+    pub async fn report_peer_misbehavior(
+        &self,
+        peer: PeerId,
+        reason: impl Into<String>,
+    ) -> Result<(), NetworkError> {
+        self.send_cmd(P2pCommand::ReportPeerMisbehavior {
+            peer,
+            reason: reason.into(),
+        })
+        .await
+    }
+
+    /// Removes `peer` from the Swarm `block_list` and clears any recorded strikes.
+    pub async fn unban_peer(&self, peer: PeerId) -> Result<(), NetworkError> {
+        self.send_cmd(P2pCommand::UnbanPeer(peer)).await
+    }
+
     /// Signals the background P2P Swarm task to shut down cleanly.
     pub async fn shutdown(&self) -> Result<(), NetworkError> {
         self.send_cmd(P2pCommand::Shutdown).await
@@ -210,6 +274,11 @@ pub fn spawn_p2p_with_peers_counter(
     if config.max_peers == 0 {
         return Err(NetworkError::InvalidConfig(
             "max_peers must be greater than zero".into(),
+        ));
+    }
+    if config.max_peer_strikes == 0 {
+        return Err(NetworkError::InvalidConfig(
+            "max_peer_strikes must be greater than zero".into(),
         ));
     }
 
@@ -263,6 +332,9 @@ pub fn spawn_p2p_with_peers_counter(
     let local_peer_id = *swarm.local_peer_id();
     active_peers.store(0, Ordering::Relaxed);
     let gossip_ready_peers = Arc::new(AtomicUsize::new(0));
+    let banned_peers = Arc::new(AtomicUsize::new(0));
+    let kademlia_routing_peers = Arc::new(AtomicUsize::new(0));
+    let denied_connections = Arc::new(AtomicUsize::new(0));
 
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -271,48 +343,437 @@ pub fn spawn_p2p_with_peers_counter(
         local_peer_id,
         active_peers: Arc::clone(&active_peers),
         gossip_ready_peers: Arc::clone(&gossip_ready_peers),
+        banned_peers: Arc::clone(&banned_peers),
+        kademlia_routing_peers: Arc::clone(&kademlia_routing_peers),
+        denied_connections: Arc::clone(&denied_connections),
         cmd_tx,
     };
 
+    let state = SwarmState {
+        tx_topic_hash: tx_topic.hash(),
+        consensus_topic_hash: consensus_topic.hash(),
+        max_peers: config.max_peers,
+        max_peer_strikes: config.max_peer_strikes,
+        connected_peers: HashSet::new(),
+        peer_topics: HashMap::new(),
+        peer_strikes: HashMap::new(),
+        active_peers,
+        gossip_ready_peers,
+        banned_peers,
+        kademlia_routing_peers,
+        denied_connections,
+        event_tx,
+    };
+
     let bootnodes = config.bootnodes;
-    let max_peers = config.max_peers;
 
     tokio::spawn(async move {
-        run_swarm_loop(
-            swarm,
-            tx_topic,
-            consensus_topic,
-            bootnodes,
-            max_peers,
-            active_peers,
-            gossip_ready_peers,
-            cmd_rx,
-            event_tx,
-        )
-        .await;
+        run_swarm_loop(swarm, tx_topic, consensus_topic, bootnodes, state, cmd_rx).await;
     });
 
     Ok((handle, event_rx))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SwarmState {
+    tx_topic_hash: TopicHash,
+    consensus_topic_hash: TopicHash,
+    max_peers: usize,
+    max_peer_strikes: u32,
+    connected_peers: HashSet<PeerId>,
+    peer_topics: HashMap<PeerId, HashSet<TopicHash>>,
+    peer_strikes: HashMap<PeerId, u32>,
+    active_peers: Arc<AtomicUsize>,
+    gossip_ready_peers: Arc<AtomicUsize>,
+    banned_peers: Arc<AtomicUsize>,
+    kademlia_routing_peers: Arc<AtomicUsize>,
+    denied_connections: Arc<AtomicUsize>,
+    event_tx: mpsc::Sender<P2pEvent>,
+}
+
+impl SwarmState {
+    fn emit(&self, event: P2pEvent) -> bool {
+        emit_event(&self.event_tx, event)
+    }
+
+    fn refresh_gossip_ready_count(&self) {
+        let ready = self
+            .peer_topics
+            .values()
+            .filter(|topics| {
+                topics.contains(&self.tx_topic_hash) && topics.contains(&self.consensus_topic_hash)
+            })
+            .count();
+        self.gossip_ready_peers.store(ready, Ordering::Relaxed);
+    }
+
+    fn refresh_kademlia_routing_count(&self, swarm: &mut Swarm<ElevaBehaviour>) {
+        let count: usize = swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .map(|bucket| bucket.num_entries())
+            .sum();
+        self.kademlia_routing_peers.store(count, Ordering::Relaxed);
+    }
+
+    fn record_peer_strike(
+        &mut self,
+        swarm: &mut Swarm<ElevaBehaviour>,
+        peer: PeerId,
+        reason: String,
+    ) -> bool {
+        if peer == *swarm.local_peer_id() {
+            warn!(%peer, %reason, "ignoring misbehavior strike targeting local PeerId");
+            return true;
+        }
+
+        if swarm.behaviour().block_list.blocked_peers().contains(&peer) {
+            let _ = swarm.disconnect_peer_id(peer);
+            return true;
+        }
+
+        // Prevent Sybil memory exhaustion from disconnected ephemeral peers.
+        let strike_cap = self.max_peers.max(MAX_TRACKED_STRIKE_PEERS);
+        if !self.peer_strikes.contains_key(&peer) && self.peer_strikes.len() >= strike_cap {
+            self.peer_strikes
+                .retain(|tracked_peer, _| self.connected_peers.contains(tracked_peer));
+        }
+
+        let strikes = self.peer_strikes.entry(peer).or_insert(0);
+        *strikes = strikes.saturating_add(1);
+        let current_strikes = *strikes;
+
+        warn!(
+            %peer,
+            strikes = current_strikes,
+            max_peer_strikes = self.max_peer_strikes,
+            %reason,
+            "recorded peer misbehavior strike"
+        );
+
+        if current_strikes >= self.max_peer_strikes {
+            self.peer_strikes.remove(&peer);
+            let newly_banned = swarm.behaviour_mut().block_list.block_peer(peer);
+            swarm.behaviour_mut().kademlia.remove_peer(&peer);
+            let _ = swarm.disconnect_peer_id(peer);
+
+            let banned_total = swarm.behaviour().block_list.blocked_peers().len();
+            self.banned_peers.store(banned_total, Ordering::Relaxed);
+            self.refresh_kademlia_routing_count(swarm);
+
+            if newly_banned {
+                warn!(
+                    %peer,
+                    strikes = current_strikes,
+                    banned_total,
+                    %reason,
+                    "peer reached strike limit; banned and disconnected"
+                );
+                return self.emit(P2pEvent::PeerBanned { peer, reason });
+            }
+        }
+
+        true
+    }
+
+    fn unban_peer(&mut self, swarm: &mut Swarm<ElevaBehaviour>, peer: PeerId) {
+        let removed = swarm.behaviour_mut().block_list.unblock_peer(peer);
+        self.peer_strikes.remove(&peer);
+        let banned_total = swarm.behaviour().block_list.blocked_peers().len();
+        self.banned_peers.store(banned_total, Ordering::Relaxed);
+        if removed {
+            info!(%peer, banned_total, "unbanned P2P peer");
+        } else {
+            debug!(%peer, "unban requested for peer not in block_list");
+        }
+    }
+
+    fn handle_swarm_event(
+        &mut self,
+        swarm: &mut Swarm<ElevaBehaviour>,
+        event: SwarmEvent<ElevaBehaviourEvent>,
+    ) -> bool {
+        match event {
+            SwarmEvent::NewListenAddr { address, .. } => {
+                info!(%address, peer_id = %swarm.local_peer_id(), "P2P listener bound");
+                self.emit(P2pEvent::ListeningOn(address))
+            }
+            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                if !self.connected_peers.contains(&peer_id)
+                    && self.connected_peers.len() >= self.max_peers
+                {
+                    warn!(
+                        %peer_id,
+                        max_peers = self.max_peers,
+                        "rejecting connection above max_peers cap"
+                    );
+                    let _ = swarm.disconnect_peer_id(peer_id);
+                    return true;
+                }
+                if self.connected_peers.insert(peer_id) {
+                    self.active_peers
+                        .store(self.connected_peers.len(), Ordering::Relaxed);
+                    info!(
+                        %peer_id,
+                        active = self.connected_peers.len(),
+                        "P2P peer connected"
+                    );
+                    return self.emit(P2pEvent::PeerConnected(peer_id));
+                }
+                true
+            }
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established,
+                ..
+            } => {
+                if num_established == 0 && self.connected_peers.remove(&peer_id) {
+                    self.active_peers
+                        .store(self.connected_peers.len(), Ordering::Relaxed);
+                    self.peer_topics.remove(&peer_id);
+                    self.refresh_gossip_ready_count();
+                    info!(
+                        %peer_id,
+                        active = self.connected_peers.len(),
+                        "P2P peer disconnected"
+                    );
+                    return self.emit(P2pEvent::PeerDisconnected(peer_id));
+                }
+                true
+            }
+            SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                debug!(?peer_id, %error, "outbound P2P dial failed");
+                true
+            }
+            SwarmEvent::IncomingConnectionError { error, .. } => {
+                if matches!(error, ListenError::Denied { .. }) {
+                    self.denied_connections.fetch_add(1, Ordering::Relaxed);
+                    warn!(%error, "denied inbound P2P connection from blocked peer");
+                } else {
+                    debug!(%error, "inbound P2P connection error");
+                }
+                true
+            }
+            SwarmEvent::Behaviour(behaviour_event) => match behaviour_event {
+                ElevaBehaviourEvent::Gossipsub(gossip_ev) => match gossip_ev {
+                    gossipsub::Event::Message {
+                        propagation_source,
+                        message,
+                        ..
+                    } => {
+                        if message.data.len() > MAX_GOSSIP_MESSAGE_BYTES {
+                            warn!(
+                                peer = %propagation_source,
+                                bytes = message.data.len(),
+                                "dropping oversized gossipsub message"
+                            );
+                            return self.record_peer_strike(
+                                swarm,
+                                propagation_source,
+                                format!(
+                                    "oversized gossipsub message ({} > {MAX_GOSSIP_MESSAGE_BYTES} bytes)",
+                                    message.data.len()
+                                ),
+                            );
+                        }
+                        if message.topic == self.tx_topic_hash {
+                            match Transaction::decode_canonical(&message.data) {
+                                Ok(tx) => {
+                                    return self.emit(P2pEvent::GossipTransaction {
+                                        from: propagation_source,
+                                        tx,
+                                    });
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        peer = %propagation_source,
+                                        bytes = message.data.len(),
+                                        %err,
+                                        "dropping malformed canonical transaction frame"
+                                    );
+                                    return self.record_peer_strike(
+                                        swarm,
+                                        propagation_source,
+                                        format!("malformed canonical transaction frame: {err}"),
+                                    );
+                                }
+                            }
+                        } else if message.topic == self.consensus_topic_hash {
+                            match ConsensusMessage::decode_canonical(&message.data) {
+                                Ok(decoded) => {
+                                    return self.emit(P2pEvent::GossipConsensus {
+                                        from: propagation_source,
+                                        message: decoded,
+                                    });
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        peer = %propagation_source,
+                                        bytes = message.data.len(),
+                                        %err,
+                                        "dropping malformed canonical consensus frame"
+                                    );
+                                    return self.record_peer_strike(
+                                        swarm,
+                                        propagation_source,
+                                        format!("malformed canonical consensus frame: {err}"),
+                                    );
+                                }
+                            }
+                        } else {
+                            debug!(
+                                peer = %propagation_source,
+                                topic = %message.topic,
+                                "ignoring gossipsub message on unsubscribed topic"
+                            );
+                        }
+                        true
+                    }
+                    gossipsub::Event::Subscribed { peer_id, topic } => {
+                        self.peer_topics.entry(peer_id).or_default().insert(topic);
+                        self.refresh_gossip_ready_count();
+                        trace!(%peer_id, "remote peer subscribed to gossipsub topic");
+                        true
+                    }
+                    gossipsub::Event::Unsubscribed { peer_id, topic } => {
+                        if let Some(topics) = self.peer_topics.get_mut(&peer_id) {
+                            topics.remove(&topic);
+                        }
+                        self.refresh_gossip_ready_count();
+                        true
+                    }
+                    gossipsub::Event::GossipsubNotSupported { peer_id } => {
+                        debug!(%peer_id, "remote peer does not support gossipsub");
+                        true
+                    }
+                    gossipsub::Event::SlowPeer { peer_id, .. } => {
+                        debug!(%peer_id, "slow gossipsub peer detected");
+                        true
+                    }
+                },
+                ElevaBehaviourEvent::Sync(sync_ev) => match sync_ev {
+                    request_response::Event::Message { peer, message, .. } => match message {
+                        request_response::Message::Request {
+                            request, channel, ..
+                        } => self.emit(P2pEvent::SyncRequestReceived {
+                            peer,
+                            request,
+                            channel,
+                        }),
+                        request_response::Message::Response { response, .. } => {
+                            self.emit(P2pEvent::SyncResponseReceived { peer, response })
+                        }
+                    },
+                    request_response::Event::OutboundFailure {
+                        peer,
+                        request_id,
+                        error,
+                        ..
+                    } => {
+                        warn!(%peer, %request_id, %error, "outbound sync request failed");
+                        true
+                    }
+                    request_response::Event::InboundFailure {
+                        peer,
+                        request_id,
+                        error,
+                        ..
+                    } => {
+                        warn!(%peer, %request_id, %error, "inbound sync request failed");
+                        true
+                    }
+                    request_response::Event::ResponseSent {
+                        peer, request_id, ..
+                    } => {
+                        trace!(%peer, %request_id, "sync response transmitted");
+                        true
+                    }
+                },
+                ElevaBehaviourEvent::Identify(identify_ev) => {
+                    if let identify::Event::Received { peer_id, info, .. } = identify_ev {
+                        if swarm.behaviour().block_list.blocked_peers().contains(&peer_id) {
+                            debug!(%peer_id, "ignoring identify response from blocked peer");
+                            return true;
+                        }
+                        debug!(
+                            %peer_id,
+                            protocol = %info.protocol_version,
+                            agent = %info.agent_version,
+                            addrs = info.listen_addrs.len(),
+                            "identified remote peer; registering listen addresses into Kademlia"
+                        );
+                        for addr in info
+                            .listen_addrs
+                            .into_iter()
+                            .take(MAX_IDENTIFY_ADDRS_PER_PEER)
+                        {
+                            swarm.add_peer_address(peer_id, addr.clone());
+                            swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
+                        }
+                        self.refresh_kademlia_routing_count(swarm);
+                    }
+                    true
+                }
+                ElevaBehaviourEvent::Ping(ping_ev) => {
+                    trace!(peer = %ping_ev.peer, result = ?ping_ev.result, "ping event");
+                    true
+                }
+                ElevaBehaviourEvent::Kademlia(kad_ev) => {
+                    match kad_ev {
+                        kad::Event::RoutingUpdated {
+                            peer,
+                            is_new_peer,
+                            addresses,
+                            old_peer,
+                            ..
+                        } => {
+                            debug!(
+                                %peer,
+                                is_new_peer,
+                                addr_count = addresses.len(),
+                                ?old_peer,
+                                "Kademlia routing table updated"
+                            );
+                            self.refresh_kademlia_routing_count(swarm);
+                        }
+                        kad::Event::OutboundQueryProgressed {
+                            id, result, step, ..
+                        } => {
+                            trace!(?id, ?result, ?step, "Kademlia outbound query progressed");
+                        }
+                        kad::Event::InboundRequest { request } => {
+                            trace!(?request, "Kademlia inbound request handled");
+                        }
+                        kad::Event::UnroutablePeer { peer } => {
+                            trace!(%peer, "Kademlia peer has no known listen address yet");
+                        }
+                        kad::Event::RoutablePeer { peer, address } => {
+                            trace!(%peer, %address, "Kademlia routable peer discovered");
+                        }
+                        kad::Event::PendingRoutablePeer { peer, address } => {
+                            trace!(%peer, %address, "Kademlia peer pending routing insertion");
+                        }
+                        kad::Event::ModeChanged { new_mode } => {
+                            debug!(?new_mode, "Kademlia mode changed");
+                        }
+                    }
+                    true
+                }
+                ElevaBehaviourEvent::BlockList(never) => match never {},
+            },
+            _ => true,
+        }
+    }
+}
+
 async fn run_swarm_loop(
     mut swarm: Swarm<ElevaBehaviour>,
     tx_topic: IdentTopic,
     consensus_topic: IdentTopic,
     bootnodes: Vec<Multiaddr>,
-    max_peers: usize,
-    active_peers: Arc<AtomicUsize>,
-    gossip_ready_peers: Arc<AtomicUsize>,
+    mut state: SwarmState,
     mut cmd_rx: mpsc::Receiver<P2pCommand>,
-    event_tx: mpsc::Sender<P2pEvent>,
 ) {
-    let tx_topic_hash = tx_topic.hash();
-    let consensus_topic_hash = consensus_topic.hash();
-
-    let mut connected_peers: HashSet<PeerId> = HashSet::new();
-    let mut peer_topics: HashMap<PeerId, HashSet<TopicHash>> = HashMap::new();
-
     // Initiate initial dials to any configured bootnodes.
     for addr in &bootnodes {
         dial_addr(&mut swarm, addr).await;
@@ -349,6 +810,14 @@ async fn run_swarm_loop(
                             warn!("failed to send sync response: response channel closed or timed out");
                         }
                     }
+                    P2pCommand::ReportPeerMisbehavior { peer, reason } => {
+                        if !state.record_peer_strike(&mut swarm, peer, reason) {
+                            break;
+                        }
+                    }
+                    P2pCommand::UnbanPeer(peer) => {
+                        state.unban_peer(&mut swarm, peer);
+                    }
                     P2pCommand::Shutdown => {
                         info!(peer_id = %swarm.local_peer_id(), "shutting down Eleva P2P swarm");
                         break;
@@ -356,257 +825,23 @@ async fn run_swarm_loop(
                 }
             }
             _ = retry_ticker.tick(), if !bootnodes.is_empty() => {
-                if connected_peers.is_empty() {
+                if state.connected_peers.is_empty() {
                     for addr in &bootnodes {
                         dial_addr(&mut swarm, addr).await;
                     }
                 }
             }
             swarm_event = swarm.select_next_some() => {
-                let keep_running = handle_swarm_event(
-                    &mut swarm,
-                    swarm_event,
-                    &tx_topic_hash,
-                    &consensus_topic_hash,
-                    max_peers,
-                    &mut connected_peers,
-                    &mut peer_topics,
-                    &active_peers,
-                    &gossip_ready_peers,
-                    &event_tx,
-                );
-                if !keep_running {
+                if !state.handle_swarm_event(&mut swarm, swarm_event) {
                     break;
                 }
             }
         }
     }
 
-    active_peers.store(0, Ordering::Relaxed);
-    gossip_ready_peers.store(0, Ordering::Relaxed);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_swarm_event(
-    swarm: &mut Swarm<ElevaBehaviour>,
-    event: SwarmEvent<ElevaBehaviourEvent>,
-    tx_topic_hash: &TopicHash,
-    consensus_topic_hash: &TopicHash,
-    max_peers: usize,
-    connected_peers: &mut HashSet<PeerId>,
-    peer_topics: &mut HashMap<PeerId, HashSet<TopicHash>>,
-    active_peers: &Arc<AtomicUsize>,
-    gossip_ready_peers: &Arc<AtomicUsize>,
-    event_tx: &mpsc::Sender<P2pEvent>,
-) -> bool {
-    match event {
-        SwarmEvent::NewListenAddr { address, .. } => {
-            info!(%address, peer_id = %swarm.local_peer_id(), "P2P listener bound");
-            emit_event(event_tx, P2pEvent::ListeningOn(address))
-        }
-        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-            if !connected_peers.contains(&peer_id) && connected_peers.len() >= max_peers {
-                warn!(%peer_id, max_peers, "rejecting connection above max_peers cap");
-                let _ = swarm.disconnect_peer_id(peer_id);
-                return true;
-            }
-            if connected_peers.insert(peer_id) {
-                active_peers.store(connected_peers.len(), Ordering::Relaxed);
-                info!(%peer_id, active = connected_peers.len(), "P2P peer connected");
-                return emit_event(event_tx, P2pEvent::PeerConnected(peer_id));
-            }
-            true
-        }
-        SwarmEvent::ConnectionClosed {
-            peer_id,
-            num_established,
-            ..
-        } => {
-            if num_established == 0 && connected_peers.remove(&peer_id) {
-                active_peers.store(connected_peers.len(), Ordering::Relaxed);
-                peer_topics.remove(&peer_id);
-                refresh_gossip_ready_count(
-                    peer_topics,
-                    tx_topic_hash,
-                    consensus_topic_hash,
-                    gossip_ready_peers,
-                );
-                info!(%peer_id, active = connected_peers.len(), "P2P peer disconnected");
-                return emit_event(event_tx, P2pEvent::PeerDisconnected(peer_id));
-            }
-            true
-        }
-        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
-            debug!(?peer_id, %error, "outbound P2P dial failed");
-            true
-        }
-        SwarmEvent::IncomingConnectionError { error, .. } => {
-            debug!(%error, "inbound P2P connection error");
-            true
-        }
-        SwarmEvent::Behaviour(behaviour_event) => match behaviour_event {
-            ElevaBehaviourEvent::Gossipsub(gossip_ev) => match gossip_ev {
-                gossipsub::Event::Message {
-                    propagation_source,
-                    message,
-                    ..
-                } => {
-                    if message.data.len() > MAX_GOSSIP_MESSAGE_BYTES {
-                        warn!(
-                            peer = %propagation_source,
-                            bytes = message.data.len(),
-                            "dropping oversized gossipsub message"
-                        );
-                        return true;
-                    }
-                    if &message.topic == tx_topic_hash {
-                        match Transaction::decode_canonical(&message.data) {
-                            Ok(tx) => {
-                                return emit_event(
-                                    event_tx,
-                                    P2pEvent::GossipTransaction {
-                                        from: propagation_source,
-                                        tx,
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                warn!(
-                                    peer = %propagation_source,
-                                    bytes = message.data.len(),
-                                    %err,
-                                    "dropping malformed canonical transaction frame"
-                                );
-                            }
-                        }
-                    } else if &message.topic == consensus_topic_hash {
-                        match ConsensusMessage::decode_canonical(&message.data) {
-                            Ok(decoded) => {
-                                return emit_event(
-                                    event_tx,
-                                    P2pEvent::GossipConsensus {
-                                        from: propagation_source,
-                                        message: decoded,
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                warn!(
-                                    peer = %propagation_source,
-                                    bytes = message.data.len(),
-                                    %err,
-                                    "dropping malformed canonical consensus frame"
-                                );
-                            }
-                        }
-                    } else {
-                        debug!(
-                            peer = %propagation_source,
-                            topic = %message.topic,
-                            "ignoring gossipsub message on unsubscribed topic"
-                        );
-                    }
-                    true
-                }
-                gossipsub::Event::Subscribed { peer_id, topic } => {
-                    peer_topics.entry(peer_id).or_default().insert(topic);
-                    refresh_gossip_ready_count(
-                        peer_topics,
-                        tx_topic_hash,
-                        consensus_topic_hash,
-                        gossip_ready_peers,
-                    );
-                    trace!(%peer_id, "remote peer subscribed to gossipsub topic");
-                    true
-                }
-                gossipsub::Event::Unsubscribed { peer_id, topic } => {
-                    if let Some(topics) = peer_topics.get_mut(&peer_id) {
-                        topics.remove(&topic);
-                    }
-                    refresh_gossip_ready_count(
-                        peer_topics,
-                        tx_topic_hash,
-                        consensus_topic_hash,
-                        gossip_ready_peers,
-                    );
-                    true
-                }
-                gossipsub::Event::GossipsubNotSupported { peer_id } => {
-                    debug!(%peer_id, "remote peer does not support gossipsub");
-                    true
-                }
-                gossipsub::Event::SlowPeer { peer_id, .. } => {
-                    debug!(%peer_id, "slow gossipsub peer detected");
-                    true
-                }
-            },
-            ElevaBehaviourEvent::Sync(sync_ev) => match sync_ev {
-                request_response::Event::Message { peer, message, .. } => match message {
-                    request_response::Message::Request {
-                        request, channel, ..
-                    } => emit_event(
-                        event_tx,
-                        P2pEvent::SyncRequestReceived {
-                            peer,
-                            request,
-                            channel,
-                        },
-                    ),
-                    request_response::Message::Response { response, .. } => emit_event(
-                        event_tx,
-                        P2pEvent::SyncResponseReceived { peer, response },
-                    ),
-                },
-                request_response::Event::OutboundFailure {
-                    peer,
-                    request_id,
-                    error,
-                    ..
-                } => {
-                    warn!(%peer, %request_id, %error, "outbound sync request failed");
-                    true
-                }
-                request_response::Event::InboundFailure {
-                    peer,
-                    request_id,
-                    error,
-                    ..
-                } => {
-                    warn!(%peer, %request_id, %error, "inbound sync request failed");
-                    true
-                }
-                request_response::Event::ResponseSent {
-                    peer, request_id, ..
-                } => {
-                    trace!(%peer, %request_id, "sync response transmitted");
-                    true
-                }
-            },
-            ElevaBehaviourEvent::Identify(identify_ev) => {
-                if let identify::Event::Received { peer_id, info, .. } = identify_ev {
-                    debug!(
-                        %peer_id,
-                        protocol = %info.protocol_version,
-                        agent = %info.agent_version,
-                        "identified remote peer"
-                    );
-                    for addr in info
-                        .listen_addrs
-                        .into_iter()
-                        .take(MAX_IDENTIFY_ADDRS_PER_PEER)
-                    {
-                        swarm.add_peer_address(peer_id, addr);
-                    }
-                }
-                true
-            }
-            ElevaBehaviourEvent::Ping(ping_ev) => {
-                trace!(peer = %ping_ev.peer, result = ?ping_ev.result, "ping event");
-                true
-            }
-        },
-        _ => true,
-    }
+    state.active_peers.store(0, Ordering::Relaxed);
+    state.gossip_ready_peers.store(0, Ordering::Relaxed);
+    state.kademlia_routing_peers.store(0, Ordering::Relaxed);
 }
 
 fn publish_canonical<T: CanonicalCodec>(
@@ -662,19 +897,6 @@ fn emit_event(event_tx: &mpsc::Sender<P2pEvent>, event: P2pEvent) -> bool {
             true
         }
     }
-}
-
-fn refresh_gossip_ready_count(
-    peer_topics: &HashMap<PeerId, HashSet<TopicHash>>,
-    tx_topic_hash: &TopicHash,
-    consensus_topic_hash: &TopicHash,
-    gossip_ready_peers: &Arc<AtomicUsize>,
-) {
-    let ready = peer_topics
-        .values()
-        .filter(|topics| topics.contains(tx_topic_hash) && topics.contains(consensus_topic_hash))
-        .count();
-    gossip_ready_peers.store(ready, Ordering::Relaxed);
 }
 
 /// Dials `addr`, resolving `/dns`, `/dns4`, or `/dns6` hostnames via Tokio if present.

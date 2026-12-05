@@ -34,13 +34,13 @@ Legacy Layer 1 blockchains (Bitcoin, Ethereum, Solana) depend on elliptic-curve 
 - **Primary Signatures**: **ML-DSA-87 (NIST FIPS 204, Security Category 5)** via pure-Rust `fips204 0.5.0`, cross-verified byte-for-byte against RustCrypto `ml-dsa 0.1.2` with FIPS 204 domain-separated contexts (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`, `ELEVA-VOTE-v1:`).
 - **Native Hybrid Quantum Vaults (`ML-DSA-87 + SLH-DSA`)**: Dual-assumption on-chain vaults requiring **both** a lattice signature (`ML-DSA-87`) AND a hash-based signature (`SLH-DSA-SHA2-256s`) plus optional block-height timelocks — verified in **`0.90 ms`** (`37,240 B` dual-signed wire payload). Even if lattice cryptography were ever broken, vault funds remain protected by hash-based signatures.
 - **Anti-Rugpull Protocol-Enforced Vesting**: Consensus-enforced cliff + pure-integer linear vesting schedules (`VestingSchedule`) committed into `state_root` — unvested founder/treasury coins are mathematically unspendable before schedule height.
-- **Proof-of-Stake Staking, Slashing & Crash-Safe BFT WAL**: On-chain validator staking, delegation, unbonding periods, automatic 20% equivocation slashing & jailing bridged directly from Tendermint `EquivocationEvidence` (slashing burned to `total_burned` with exact supply conservation), plus fsynced SHA-384-authenticated `bft.wal` preventing post-crash double-signing.
+- **Proof-of-Stake Staking, Slashing, Epoch Rotation & Crash-Safe BFT WAL**: On-chain validator staking, delegation, unbonding periods, automatic 20% equivocation slashing & jailing bridged directly from Tendermint `EquivocationEvidence` (slashing burned to `total_burned` with exact supply conservation), dynamic epoch validator rotation (`--epoch-length`), durable `BLOCK_QCS` persistence across restarts, and fsynced SHA-384-authenticated `bft.wal` preventing post-crash double-signing.
 - **1-Click Public Testnet Deployment Pack**: Ready-to-deploy [deploy/](deploy/PUBLIC_TESTNET_GUIDE.md) stack with Caddy automatic HTTPS/WSS edge proxy, hardened 4-node Docker Compose testnet, and free Vercel deployment config (`apps/explorer/vercel.json`).
 - **Hashing & State Commitments**: **SHA-384 (NIST FIPS 180-4)** domain-separated tagged hashing & binary Merkle trees (192-bit Grover post-quantum preimage resistance).
 - **Monetary Integrity**: Hard cap of **`100,000,000.00000000 ELV`** (`10^16` atomic units, 8 decimals), strict checked `u64`/`u128` arithmetic with `overflow-checks = true` in release builds, zero floating-point math, zero mint opcodes, and global supply conservation asserted on every block & cold boot.
-- **Consensus & Networking**: **Tendermint BFT** (arXiv:1807.04938) with >2/3 **ML-DSA-87 Quorum Certificates**, verifiable `EquivocationEvidence`, and `libp2p 0.57.1` dual TCP+Noise & QUIC (`0.14.0`) Gossipsub + block sync (with honest disclosure of upstream non-PQ transport dependencies).
-- **Crash-Safe Storage**: Pure-Rust ACID MVCC **`redb 5.0.1`** behind an abstract `LedgerStore` trait with cold-restart genesis, signature, state-root, and supply audits.
-- **Desktop Wallet & Explorer**: **Tauri v2** desktop wallet (private keys isolated strictly inside Rust `Zeroizing` memory + Argon2id 64 MiB + AES-256-GCM vault) and **Next.js 16** dark block explorer backed 100% by live REST & WebSocket node telemetry.
+- **Consensus & Networking**: **Tendermint BFT** (arXiv:1807.04938) with >2/3 **ML-DSA-87 Quorum Certificates**, verifiable `EquivocationEvidence`, and `libp2p 0.57.1` dual TCP+Noise & QUIC (`0.14.0`) Gossipsub + block sync + **Kademlia DHT** discovery + **automatic strike-based peer banning** (with honest disclosure of upstream non-PQ transport dependencies).
+- **Crash-Safe Storage & Verifiable Fast-Sync Snapshots**: Pure-Rust ACID MVCC **`redb 5.0.1`** behind an abstract `LedgerStore` trait persisting accounts, blocks, vesting schedules, hybrid vaults, PoS staking/slashing, and `BLOCK_QCS`, plus cryptographically self-verifying `StateSnapshot` fast-sync (`elevad snapshot-export` / `snapshot-restore`) and cold-restart state-root/supply audits.
+- **Desktop Wallet & Explorer**: **Tauri v2** desktop wallet (private keys isolated strictly inside Rust `Zeroizing` memory + Argon2id 64 MiB + AES-256-GCM vault + Rust-enforced idle auto-lock timer) and **Next.js 16** dark block explorer backed 100% by live REST & WebSocket node telemetry.
 
 ---
 
@@ -131,8 +131,8 @@ cd apps/wallet && npm ci && npm run tauri dev
 ### 5. Run the Full Verification & Benchmark Suites
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                                      # 86 zero-mock tests (incl. SLH-DSA, Hybrid Vaults, Vesting, PoS Slashing, BFT WAL, proptest & 6,400+ fuzz mutations)
-cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 8 Tauri Rust vault isolation tests (94 total Rust tests)
+cargo test --workspace                                      # 98 zero-mock tests (ML-DSA-87, SLH-DSA, Hybrid Vaults, Vesting, PoS Slashing, BFT WAL/QCs/Epoch Rotation, Snapshots, Kademlia+Banning, RPC, proptest & 6,400+ fuzz mutations)
+cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 9 Tauri Rust vault isolation & auto-lock tests (107 total Rust tests)
 cargo run --release --bin eleva-bench                       # Live 8-metric hardware benchmark suite
 ```
 

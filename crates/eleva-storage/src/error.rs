@@ -56,4 +56,10 @@ pub enum StorageError {
 
     #[error("corrupted ledger index: {0}")]
     CorruptedIndex(String),
+
+    #[error("snapshot digest mismatch: expected {expected}, actual {actual}")]
+    SnapshotDigestMismatch { expected: Hash384, actual: Hash384 },
+
+    #[error("invalid state snapshot: {0}")]
+    InvalidSnapshot(String),
 }

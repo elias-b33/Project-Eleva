@@ -1,6 +1,7 @@
 use crate::dto::{
-    AccountDto, BlockDetailDto, BlockSummaryDto, ChainEvent, FaucetResponse, HealthDto, MempoolDto,
-    NetworkStatusDto, SubmitTxResponse, TransactionDto,
+    AccountDto, BlockDetailDto, BlockSummaryDto, ChainEvent, FaucetResponse, HealthDto,
+    HybridVaultDto, MempoolDto, NetworkStatusDto, StakingOverviewDto, SubmitTxResponse,
+    TransactionDto, ValidatorStakeDto, VestingDto,
 };
 use crate::error::RpcError;
 use eleva_consensus::{ConsensusMode, SingleNodeEngine};
@@ -608,6 +609,152 @@ impl RpcService {
             )?);
         }
         Ok(MempoolDto { stats, pending })
+    }
+
+    /// Queries the protocol-enforced on-chain vesting schedule (if any) for `address_str`.
+    pub fn vesting_by_address(&self, address_str: &str) -> Result<VestingDto, RpcError> {
+        let addr = self.parse_network_address(address_str)?;
+        let network = self.inner.config.network;
+        self.with_store(|store, _| {
+            let meta = store.chain_meta()?;
+            let schedule = store
+                .get_vesting_schedule(&addr)?
+                .ok_or_else(|| RpcError::NotFound(format!("no vesting schedule for '{address_str}'")))?;
+            let acct = store.get_account(&addr)?;
+            let vested = schedule.vested_amount(meta.tip_height);
+            let remaining_locked = schedule.locked_amount(meta.tip_height);
+            let spendable = acct.balance.saturating_sub(remaining_locked);
+            Ok(VestingDto {
+                beneficiary_bech32m: schedule.beneficiary.to_bech32m(network)?,
+                total_locked_atomic: schedule.total_locked,
+                total_locked_elv: format_elv(schedule.total_locked),
+                vested_atomic: vested,
+                vested_elv: format_elv(vested),
+                remaining_locked_atomic: remaining_locked,
+                remaining_locked_elv: format_elv(remaining_locked),
+                spendable_atomic: spendable,
+                spendable_elv: format_elv(spendable),
+                start_height: schedule.start_height,
+                cliff_height: schedule.cliff_height,
+                end_height: schedule.end_height,
+                current_height: meta.tip_height,
+            })
+        })
+    }
+
+    /// Lists all active native Hybrid Quantum Vaults (`ML-DSA-87 + SLH-DSA`) on chain.
+    pub fn list_vaults(&self) -> Result<Vec<HybridVaultDto>, RpcError> {
+        let network = self.inner.config.network;
+        self.with_store(|store, _| {
+            let meta = store.chain_meta()?;
+            let vaults = store.list_hybrid_vaults()?;
+            let mut out = Vec::with_capacity(vaults.len());
+            for v in vaults {
+                let sec_alg = v
+                    .secondary_slhdsa_addr
+                    .algorithm()
+                    .map(|a| a.name().to_string())
+                    .unwrap_or_else(|_| "SLH-DSA".to_string());
+                out.push(HybridVaultDto {
+                    vault_id: v.vault_id.to_hex(),
+                    primary_mldsa_bech32m: v.primary_mldsa_addr.to_bech32m(network)?,
+                    secondary_slhdsa_bech32m: v.secondary_slhdsa_addr.to_bech32m(network)?,
+                    secondary_algorithm: sec_alg,
+                    balance_atomic: v.balance,
+                    balance_elv: format_elv(v.balance),
+                    nonce: v.nonce,
+                    unlock_height: v.unlock_height,
+                    is_unlocked: meta.tip_height >= v.unlock_height,
+                    current_height: meta.tip_height,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Looks up a native Hybrid Quantum Vault by its 96-hex SHA-384 `vault_id`.
+    pub fn vault_by_id(&self, vault_id_hex: &str) -> Result<HybridVaultDto, RpcError> {
+        let vault_id = parse_hex_hash(vault_id_hex, "vault id")?;
+        let network = self.inner.config.network;
+        self.with_store(|store, _| {
+            let meta = store.chain_meta()?;
+            let v = store
+                .get_hybrid_vault(&vault_id)?
+                .ok_or_else(|| RpcError::NotFound(format!("hybrid vault '{vault_id}' not found")))?;
+            let sec_alg = v
+                .secondary_slhdsa_addr
+                .algorithm()
+                .map(|a| a.name().to_string())
+                .unwrap_or_else(|_| "SLH-DSA".to_string());
+            Ok(HybridVaultDto {
+                vault_id: v.vault_id.to_hex(),
+                primary_mldsa_bech32m: v.primary_mldsa_addr.to_bech32m(network)?,
+                secondary_slhdsa_bech32m: v.secondary_slhdsa_addr.to_bech32m(network)?,
+                secondary_algorithm: sec_alg,
+                balance_atomic: v.balance,
+                balance_elv: format_elv(v.balance),
+                nonce: v.nonce,
+                unlock_height: v.unlock_height,
+                is_unlocked: meta.tip_height >= v.unlock_height,
+                current_height: meta.tip_height,
+            })
+        })
+    }
+
+    /// Returns live on-chain Proof-of-Stake staking, delegation, unbonding, and slashing overview.
+    pub fn staking_overview(&self) -> Result<StakingOverviewDto, RpcError> {
+        let network = self.inner.config.network;
+        self.with_store(|store, _| {
+            let meta = store.chain_meta()?;
+            let staking = store.load_staking_state()?;
+            let mut total_staked: u64 = 0;
+            let mut active_count: usize = 0;
+            let mut validators = Vec::with_capacity(staking.validators.len());
+            for v in staking.validators.values() {
+                let total = v.total_stake()?;
+                total_staked = total_staked
+                    .checked_add(total)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                if !v.jailed && total >= staking.config.min_validator_stake {
+                    active_count += 1;
+                }
+                validators.push(ValidatorStakeDto {
+                    address_bech32m: v.address.to_bech32m(network)?,
+                    self_stake_atomic: v.self_stake,
+                    self_stake_elv: format_elv(v.self_stake),
+                    delegated_stake_atomic: v.delegated_stake,
+                    delegated_stake_elv: format_elv(v.delegated_stake),
+                    total_stake_atomic: total,
+                    total_stake_elv: format_elv(total),
+                    delegator_count: v.delegators.len(),
+                    jailed: v.jailed,
+                    slashed_total_atomic: v.slashed_total,
+                    slashed_total_elv: format_elv(v.slashed_total),
+                });
+            }
+            let mut total_unbonding: u64 = 0;
+            for u in &staking.unbondings {
+                total_unbonding = total_unbonding
+                    .checked_add(u.amount)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+            }
+            Ok(StakingOverviewDto {
+                min_validator_stake_atomic: staking.config.min_validator_stake,
+                min_validator_stake_elv: format_elv(staking.config.min_validator_stake),
+                unbonding_blocks: staking.config.unbonding_blocks,
+                equivocation_slash_bps: staking.config.equivocation_slash_bps,
+                active_validator_count: active_count,
+                total_staked_atomic: total_staked,
+                total_staked_elv: format_elv(total_staked),
+                total_unbonding_atomic: total_unbonding,
+                total_unbonding_elv: format_elv(total_unbonding),
+                total_burned_atomic: meta.total_burned,
+                total_burned_elv: format_elv(meta.total_burned),
+                unbonding_entries: staking.unbondings.len(),
+                processed_equivocations: staking.processed_evidence.len(),
+                validators,
+            })
+        })
     }
 
     /// Decodes a canonical ECBE hex-encoded signed transaction, validates its ML-DSA-87 signature

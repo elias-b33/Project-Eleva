@@ -14,27 +14,26 @@
 
 ---
 
-## Verification Matrix (Complete M0–M6)
+## Verification Matrix (Complete M0–M6 + Hardening Sprint)
 
 Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASSED (0 warnings across 10 crates)**
-- `cargo clippy --no-deps -p eleva-crypto --features slh-dsa --all-targets -- -D warnings`: **PASSED (0 warnings)**
 - `cargo clippy --manifest-path apps/wallet/src-tauri/Cargo.toml --all-targets -- -D warnings`: **PASSED (0 warnings)**
-- `cargo test --workspace`: **75 passed, 0 failed, 0 ignored**
-  - `eleva-crypto` (`security_vectors.rs`): **12 passed**
-  - `eleva-core` (`security_invariants.rs` 9 + `property_invariants.rs` 4 + `fuzz_corpus_regression.rs` 4): **17 passed** (includes 256-case `proptest` suites + 6,400+ structured adversarial fuzz mutations)
-  - `eleva-storage` (unit 2 + `persistence.rs` 6 + `crash_recovery.rs` 3): **11 passed**
-  - `eleva-consensus` (`single_node.rs` 3 + `tendermint_bft.rs` 6): **9 passed**
+- `cargo test --workspace`: **98 passed, 0 failed, 0 ignored**
+  - `eleva-crypto` (`security_vectors.rs` 12 + `slh_dsa_agility.rs` 3): **15 passed** (ML-DSA-87 + default-enabled NIST FIPS 205 `SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s`)
+  - `eleva-core` (`security_invariants.rs` 9 + `property_invariants.rs` 4 + `fuzz_corpus_regression.rs` 4 + `vesting_vaults_staking.rs` 5): **22 passed** (256-case `proptest` suites, 6,400+ fuzz mutations, vesting locks, dual-signed Hybrid Quantum Vaults & PoS slashing)
+  - `eleva-storage` (unit 4 + `persistence.rs` 6 + `crash_recovery.rs` 3 + `extended_persistence.rs` 3): **16 passed** (ACID `redb` vesting/vaults/staking/BLOCK_QCS persistence, raw tamper detection & `StateSnapshot` fast-sync export/restore)
+  - `eleva-consensus` (`single_node.rs` 3 + `tendermint_bft.rs` 6 + `bft_wal_and_slashing.rs` 5): **14 passed** (fsynced `bft.wal`, PoS slashing bridge, durable `BLOCK_QCS` across cold restart & dynamic epoch PoS validator rotation)
   - `eleva-mempool` (`mempool_tests.rs`): **10 passed**
-  - `eleva-network` (unit 3 + `p2p_sync.rs` 3): **6 passed**
-  - `eleva-rpc` (`rpc_api.rs`): **8 passed**
+  - `eleva-network` (unit 3 + `p2p_sync.rs` 3 + `hardening.rs` 4): **10 passed** (QUIC/TCP Gossipsub, sync, Kademlia DHT & automatic strike-based peer banning)
+  - `eleva-rpc` (`rpc_api.rs`): **9 passed** (REST + JSON-RPC 2.0 + RFC 6455 WebSocket + vesting/vaults/staking endpoints + faucet rate limits)
   - `eleva-node` (`node_lifecycle.rs` 1 + `rpc_restart.rs` 1): **2 passed**
-- `cargo test --release -p eleva-crypto --features slh-dsa --test slh_dsa_agility`: **3 passed, 0 failed** (NIST FIPS 205 `SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s`)
-- `cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml`: **8 passed, 0 failed**
+- `cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml`: **9 passed, 0 failed** (including Rust-enforced idle auto-lock & secret zeroization test)
+- **Total Rust Tests**: **107/107 passed, 0 failed, 0 ignored**
 - `cargo bench -p eleva-bench --bench crypto_and_core -- --test`: **PASSED (7 Criterion benchmark groups)**
 - `apps/explorer`: `npx.cmd tsc --noEmit` (**0 errors**) + `npm.cmd run build` (Next.js 16.5.0 **clean**)
 - `apps/wallet`: `npx.cmd tsc --noEmit` (**0 errors**) + `npm.cmd run build` (Vite 8.4.1 **clean**)
-- `docker compose -f docker/docker-compose.yml config -q`: **PASSED**
+- `docker compose -f docker/docker-compose.yml config -q` & `deploy/docker-compose.public-testnet.yml`: **PASSED**
 
 ---
 
@@ -88,6 +87,14 @@ Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
 ---
 
 ## Changelog
+
+### 2026-12-05 — Protocol Hardening Sprint & Public Launch Prep (107/107 Rust Tests Passing)
+- **Public Repository**: Opened `github.com/elias-b33/Project-Eleva` publicly with repository description & 10 discoverability topics; verified 5/5 GitHub Actions CI green (including `cargo-audit` RustSec scan across root + Tauri `Cargo.lock` with 0 vulnerabilities).
+- **Extended ACID Storage & Fast-Sync Snapshots (`eleva-storage`)**: Added 6 persistent `redb` tables (`VESTING_SCHEDULES`, `HYBRID_VAULTS`, `STAKING_VALIDATORS`, `STAKING_UNBONDINGS`, `STAKING_EVIDENCE`, `BLOCK_QCS`) audited on cold restart, plus cryptographically self-verifying `StateSnapshot` export/restore and `elevad snapshot-export` / `elevad snapshot-restore` CLI commands (**16/16** storage tests).
+- **Durable BFT QCs & Dynamic Epoch PoS Rotation (`eleva-consensus` + `eleva-node`)**: Persisted finalized ML-DSA-87 Quorum Certificates in `BLOCK_QCS` (`load_qc_for_height` survives cold restarts for peer sync) and wired automatic epoch-boundary PoS validator rotation (`--epoch-length` on `elevad testnet`; **14/14** consensus tests).
+- **Vesting, Hybrid Vault & PoS Staking RPC APIs (`eleva-rpc`)**: Exposed REST (`GET /api/v1/vesting/{address}`, `/api/v1/vaults`, `/api/v1/vaults/{id}`, `/api/v1/staking`) and JSON-RPC 2.0 (`eleva_getVesting`, `eleva_getVaults`, `eleva_getVault`, `eleva_getStaking`) endpoints (**9/9** RPC tests).
+- **P2P Kademlia DHT & Strike-Based Peer Banning (`eleva-network` + `eleva-node`)**: Added pure-Rust `libp2p-kad` DHT discovery (`/eleva/v1/kad/1.0.0`), `allow_block_list` banning, and automatic 3-strike disconnection/banning for peers sending malformed gossip or invalid ML-DSA-87 transactions/consensus messages (**10/10** network tests).
+- **Desktop Wallet Auto-Lock (`apps/wallet`)**: Added Rust-enforced idle auto-lock timer (default 300s, configurable 30–3600s, zeroizes unlocked keys in Rust memory on timeout) with frontend activity tracking & preset selector UI (**9/9** Tauri Rust tests, `tsc` 0 errors, `vite build` clean).
 
 ### 2026-12-05 — Paths 1–4 Major Upgrades Completed & Pushed (94/94 Rust Tests Passing)
 - **Path 1 (CI & Tier-1 Showcase)**: Added `.github/workflows/ci.yml` (Rust workspace, SLH-DSA, Tauri wallet, Next.js explorer, Docker Compose validation, `cargo-audit`), `.github/workflows/release.yml` (Linux/Windows/macOS binaries + SHA-384 checksums + Tauri bundles), `LICENSE-MIT`, `CONTRIBUTING.md`, live browser-verified dark Explorer screenshot (`docs/assets/explorer-dashboard.png`), and showcase `README.md`.

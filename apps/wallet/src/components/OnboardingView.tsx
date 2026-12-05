@@ -22,6 +22,7 @@ import type {
 interface OnboardingViewProps {
   status: WalletStatus | null;
   tauriAvailable: boolean;
+  autoLockedNotice?: string | null;
   onUnlocked: (accounts: PublicAccountInfo[]) => void;
   onStatusRefresh: () => Promise<void>;
 }
@@ -31,6 +32,7 @@ type OnboardingMode = "create" | "recover";
 export const OnboardingView: React.FC<OnboardingViewProps> = ({
   status,
   tauriAvailable,
+  autoLockedNotice,
   onUnlocked,
   onStatusRefresh,
 }) => {
@@ -319,6 +321,12 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
 
         {isInitialized && status ? (
           <form onSubmit={handleUnlock} className="stack-md">
+            {autoLockedNotice && (
+              <div className="alert alert-amber">
+                <Lock size={16} />
+                <span>{autoLockedNotice}</span>
+              </div>
+            )}
             <div className="vault-meta-box">
               <div className="row-between">
                 <span className="muted text-xs">Encrypted Local Vault Detected</span>

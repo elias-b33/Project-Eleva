@@ -21,6 +21,8 @@ export interface WalletStatus {
   account_count: number;
   accounts: PublicAccountInfo[];
   vault_path: string;
+  auto_lock_secs: number;
+  idle_remaining_secs: number | null;
 }
 
 export interface CreateWalletResponse {

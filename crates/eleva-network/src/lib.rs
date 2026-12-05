@@ -1,9 +1,11 @@
 //! Project Eleva (`ELV`) — Post-Quantum-Aware `libp2p` P2P Networking Layer.
 //!
 //! Provides Gossipsub transaction & Tendermint BFT consensus dissemination
-//! (`/eleva/v1/txs`, `/eleva/v1/consensus`) and length-prefixed canonical ECBE block/status
-//! catch-up synchronization (`/eleva/v1/sync/1.0.0`) over dual `TCP+Noise+Yamux` and `QUIC`
-//! transports via `libp2p 0.57.1`.
+//! (`/eleva/v1/txs`, `/eleva/v1/consensus`), length-prefixed canonical ECBE block/status
+//! catch-up synchronization (`/eleva/v1/sync/1.0.0`), chain-scoped Kademlia DHT peer
+//! discovery (`/eleva/v1/kad/<chain_id>`), and automatic strike-based connection-layer
+//! peer banning (`allow_block_list`) over dual `TCP+Noise+Yamux` and `QUIC` transports
+//! via `libp2p 0.57.1`.
 //!
 //! # Explicit Disclosure: Non-Post-Quantum Transport Dependencies
 //!
@@ -42,6 +44,6 @@ pub use protocol::{
     SyncRequest, SyncResponse, TOPIC_CONSENSUS, TOPIC_TXS,
 };
 pub use service::{
-    DEFAULT_MAX_PEERS, P2pCommand, P2pConfig, P2pEvent, P2pHandle, spawn_p2p,
-    spawn_p2p_with_peers_counter,
+    DEFAULT_MAX_PEER_STRIKES, DEFAULT_MAX_PEERS, P2pCommand, P2pConfig, P2pEvent, P2pHandle,
+    spawn_p2p, spawn_p2p_with_peers_counter,
 };

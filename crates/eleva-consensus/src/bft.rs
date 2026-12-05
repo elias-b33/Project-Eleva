@@ -816,8 +816,9 @@ pub struct TendermintEngine<S: LedgerStore> {
     prevotes: HashMap<u32, BTreeMap<Address, Vote>>,
     precommits: HashMap<u32, BTreeMap<Address, Vote>>,
 
-    // Persisted QCs for finalized heights (for peer block sync)
+    // Persisted QCs for finalized heights (cached in RAM + durable in `LedgerStore::BLOCK_QCS`)
     qcs_by_height: HashMap<u64, QuorumCertificate>,
+    epoch_length: Option<u64>,
 
     // Anti-self-equivocation guard, optional crash-safe WAL & captured Byzantine evidence
     own_signed_votes: HashMap<(u64, u32, VoteType), Option<Hash384>>,
@@ -928,6 +929,7 @@ impl<S: LedgerStore> TendermintEngine<S> {
             prevotes: HashMap::new(),
             precommits: HashMap::new(),
             qcs_by_height: HashMap::new(),
+            epoch_length: None,
             own_signed_votes,
             wal,
             equivocations: Vec::new(),
@@ -968,6 +970,30 @@ impl<S: LedgerStore> TendermintEngine<S> {
 
     pub fn qc_for_height(&self, height: u64) -> Option<&QuorumCertificate> {
         self.qcs_by_height.get(&height)
+    }
+
+    /// Loads the finalized ML-DSA-87 [`QuorumCertificate`] for `height`, checking the in-memory
+    /// cache first and falling back to durable persistent storage (`BLOCK_QCS`) across restarts.
+    pub fn load_qc_for_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<QuorumCertificate>, ConsensusError> {
+        if let Some(qc) = self.qcs_by_height.get(&height) {
+            return Ok(Some(qc.clone()));
+        }
+        match self.store.get_block_qc(height)? {
+            Some(bytes) => Ok(Some(QuorumCertificate::decode_canonical(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Enables dynamic epoch-based Proof-of-Stake validator set rotation every `epoch_length` blocks.
+    pub fn set_epoch_length(&mut self, epoch_length: Option<u64>) {
+        self.epoch_length = epoch_length.filter(|&e| e > 0);
+    }
+
+    pub const fn epoch_length(&self) -> Option<u64> {
+        self.epoch_length
     }
 
     /// Starts `round` at current `height`. If this validator is the round proposer, produces
@@ -1133,9 +1159,11 @@ impl<S: LedgerStore> TendermintEngine<S> {
         let new_state =
             validate_and_apply_block(&tip.header, &current_state, &finalized.block, &self.config)?;
 
-        // 3. Commit atomically to `redb` and advance consensus height.
+        // 3. Commit block & QC atomically to `redb` and advance consensus height.
+        let qc_bytes = finalized.qc.encode_canonical()?;
         self.store.commit_block(&finalized.block, &new_state)?;
         let height = finalized.block.header.height;
+        self.store.put_block_qc(height, &qc_bytes)?;
         let round = finalized.qc.round;
         let quorum_signatures = finalized.qc.precommits.len();
         self.qcs_by_height.insert(height, finalized.qc);
@@ -1298,9 +1326,11 @@ impl<S: LedgerStore> TendermintEngine<S> {
         };
         qc.verify(&self.validators, self.config.chain_id)?;
 
-        // Commit atomically to persistent `redb` storage.
+        // Commit block & QC durably to persistent `redb` storage.
+        let qc_bytes = qc.encode_canonical()?;
         self.store.commit_block(&block, &new_state)?;
         let committed_height = block.header.height;
+        self.store.put_block_qc(committed_height, &qc_bytes)?;
         let quorum_signatures = qc.precommits.len();
         self.qcs_by_height.insert(committed_height, qc.clone());
 
@@ -1482,6 +1512,16 @@ impl<S: LedgerStore> TendermintEngine<S> {
     }
 
     fn advance_height(&mut self, next_height: u64) {
+        let completed_height = next_height.saturating_sub(1);
+        if let Some(epoch) = self.epoch_length
+            && epoch > 0
+            && completed_height > 0
+            && completed_height.is_multiple_of(epoch)
+            && let Ok(world_state) = self.store.load_world_state()
+            && let Ok(rotated) = validator_set_from_pos_state(&world_state)
+        {
+            self.validators = rotated;
+        }
         self.height = next_height;
         self.round = 0;
         self.step = BftStep::Propose;

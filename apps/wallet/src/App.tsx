@@ -16,6 +16,8 @@ import type {
 } from "./types";
 
 const POLL_INTERVAL_MS = 5000;
+const ACTIVITY_THROTTLE_MS = 15000;
+const IDLE_CHECK_INTERVAL_MS = 10000;
 
 export const App: React.FC = () => {
   const tauriAvailable = isTauriRuntime();
@@ -27,6 +29,20 @@ export const App: React.FC = () => {
   const [initializing, setInitializing] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [autoLockedNotice, setAutoLockedNotice] = useState<string | null>(null);
+
+  const applyLockedTransition = useCallback((next: WalletStatus, dueToIdle: boolean) => {
+    setStatus(next);
+    setAccountState(null);
+    setSelectedIndex(0);
+    setActiveTab("overview");
+    setGlobalError(null);
+    setAutoLockedNotice(
+      dueToIdle
+        ? "Vault automatically locked after idle timeout — all in-memory ML-DSA-87 secret keys were wiped."
+        : null
+    );
+  }, []);
 
   const loadWalletStatus = useCallback(async () => {
     if (!tauriAvailable) {
@@ -56,17 +72,35 @@ export const App: React.FC = () => {
       const resp = await walletApi.fetchAccountState(selectedIndex);
       setAccountState(resp);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("wallet is locked")) {
+        try {
+          const latest = await walletApi.walletStatus();
+          if (!latest.unlocked) {
+            applyLockedTransition(latest, true);
+            return;
+          }
+        } catch {
+          // Fall through to surface error if status lookup also fails.
+        }
+      }
       setAccountState({
         node_online: false,
         network_mismatch: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
         account: null,
         status: null,
       });
     } finally {
       setRefreshing(false);
     }
-  }, [tauriAvailable, status?.unlocked, status?.accounts.length, selectedIndex]);
+  }, [
+    tauriAvailable,
+    status?.unlocked,
+    status?.accounts.length,
+    selectedIndex,
+    applyLockedTransition,
+  ]);
 
   useEffect(() => {
     void loadWalletStatus();
@@ -91,12 +125,93 @@ export const App: React.FC = () => {
     refreshActiveAccount,
   ]);
 
+  useEffect(() => {
+    if (!tauriAvailable || !status?.unlocked) {
+      return;
+    }
+
+    let cancelled = false;
+    let lastTouchAt = Date.now();
+    let touchInFlight = false;
+
+    const handleUserActivity = () => {
+      const now = Date.now();
+      if (touchInFlight || now - lastTouchAt < ACTIVITY_THROTTLE_MS) {
+        return;
+      }
+      lastTouchAt = now;
+      touchInFlight = true;
+      void walletApi
+        .touchWalletActivity()
+        .then((next) => {
+          if (cancelled) return;
+          if (!next.unlocked) {
+            applyLockedTransition(next, true);
+          } else {
+            setStatus(next);
+          }
+        })
+        .catch(() => {
+          // Periodic idle status check will reconcile any transient IPC error.
+        })
+        .finally(() => {
+          touchInFlight = false;
+        });
+    };
+
+    const activityEvents: ReadonlyArray<keyof WindowEventMap> = [
+      "pointerdown",
+      "pointermove",
+      "keydown",
+      "wheel",
+    ];
+    for (const evt of activityEvents) {
+      window.addEventListener(evt, handleUserActivity, { passive: true });
+    }
+
+    const idleCheckTimer = window.setInterval(() => {
+      void walletApi
+        .walletStatus()
+        .then((next) => {
+          if (cancelled) return;
+          if (!next.unlocked) {
+            applyLockedTransition(next, true);
+          } else {
+            setStatus(next);
+          }
+        })
+        .catch(() => {
+          // Ignore transient status polling error; next tick retries.
+        });
+    }, IDLE_CHECK_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      for (const evt of activityEvents) {
+        window.removeEventListener(evt, handleUserActivity);
+      }
+      window.clearInterval(idleCheckTimer);
+    };
+  }, [tauriAvailable, status?.unlocked, applyLockedTransition]);
+
   const handleUnlocked = (accounts: PublicAccountInfo[]) => {
+    setAutoLockedNotice(null);
     if (accounts.length > 0) {
       setSelectedIndex(0);
     }
     setActiveTab("overview");
   };
+
+  const handleStatusUpdated = useCallback(
+    (next: WalletStatus) => {
+      if (!next.unlocked) {
+        applyLockedTransition(next, true);
+        return;
+      }
+      setStatus(next);
+    },
+    [applyLockedTransition]
+  );
 
   const handleAddAccount = async (label: string) => {
     try {
@@ -115,6 +230,10 @@ export const App: React.FC = () => {
     try {
       setGlobalError(null);
       const updated = await walletApi.setNetwork(network, rpcUrl);
+      if (!updated.unlocked) {
+        applyLockedTransition(updated, true);
+        return;
+      }
       setStatus(updated);
       setAccountState(null);
     } catch (err) {
@@ -125,10 +244,7 @@ export const App: React.FC = () => {
   const handleLock = async () => {
     try {
       const locked = await walletApi.lockWallet();
-      setStatus(locked);
-      setAccountState(null);
-      setSelectedIndex(0);
-      setActiveTab("overview");
+      applyLockedTransition(locked, false);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : String(err));
     }
@@ -150,6 +266,7 @@ export const App: React.FC = () => {
       <OnboardingView
         status={status}
         tauriAvailable={tauriAvailable}
+        autoLockedNotice={autoLockedNotice}
         onUnlocked={handleUnlocked}
         onStatusRefresh={loadWalletStatus}
       />
@@ -211,7 +328,11 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === "security" && (
-          <BackupSecurityPanel status={status} account={activeAccount} />
+          <BackupSecurityPanel
+            status={status}
+            account={activeAccount}
+            onStatusChange={handleStatusUpdated}
+          />
         )}
       </main>
     </div>

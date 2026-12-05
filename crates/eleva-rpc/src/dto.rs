@@ -238,3 +238,71 @@ pub enum ChainEvent {
         finality_status: String,
     },
 }
+
+/// Protocol-enforced on-chain vesting schedule status for an address (`GET /api/v1/vesting/{address}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VestingDto {
+    pub beneficiary_bech32m: String,
+    pub total_locked_atomic: u64,
+    pub total_locked_elv: String,
+    pub vested_atomic: u64,
+    pub vested_elv: String,
+    pub remaining_locked_atomic: u64,
+    pub remaining_locked_elv: String,
+    pub spendable_atomic: u64,
+    pub spendable_elv: String,
+    pub start_height: u64,
+    pub cliff_height: u64,
+    pub end_height: u64,
+    pub current_height: u64,
+}
+
+/// Native Hybrid Quantum Vault (`ML-DSA-87 + SLH-DSA`) view (`GET /api/v1/vaults` & `/api/v1/vaults/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridVaultDto {
+    pub vault_id: String,
+    pub primary_mldsa_bech32m: String,
+    pub secondary_slhdsa_bech32m: String,
+    pub secondary_algorithm: String,
+    pub balance_atomic: u64,
+    pub balance_elv: String,
+    pub nonce: u64,
+    pub unlock_height: u64,
+    pub is_unlocked: bool,
+    pub current_height: u64,
+}
+
+/// Proof-of-Stake validator summary inside [`StakingOverviewDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatorStakeDto {
+    pub address_bech32m: String,
+    pub self_stake_atomic: u64,
+    pub self_stake_elv: String,
+    pub delegated_stake_atomic: u64,
+    pub delegated_stake_elv: String,
+    pub total_stake_atomic: u64,
+    pub total_stake_elv: String,
+    pub delegator_count: usize,
+    pub jailed: bool,
+    pub slashed_total_atomic: u64,
+    pub slashed_total_elv: String,
+}
+
+/// On-chain Proof-of-Stake staking, delegation & slashing overview (`GET /api/v1/staking`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StakingOverviewDto {
+    pub min_validator_stake_atomic: u64,
+    pub min_validator_stake_elv: String,
+    pub unbonding_blocks: u64,
+    pub equivocation_slash_bps: u64,
+    pub active_validator_count: usize,
+    pub total_staked_atomic: u64,
+    pub total_staked_elv: String,
+    pub total_unbonding_atomic: u64,
+    pub total_unbonding_elv: String,
+    pub total_burned_atomic: u64,
+    pub total_burned_elv: String,
+    pub unbonding_entries: usize,
+    pub processed_equivocations: usize,
+    pub validators: Vec<ValidatorStakeDto>,
+}

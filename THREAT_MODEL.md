@@ -28,7 +28,7 @@ We analyze five adversary classes:
   - **[IMPLEMENTED — M1/M2]**: All wallet keys, transaction signatures, and block proposer signatures use **ML-DSA-87 (NIST FIPS 204, Security Category 5)** — no ECDSA/Ed25519 anywhere in the ledger or consensus state machine.
   - **[IMPLEMENTED — M1/M2]**: All ledger hashes use **SHA-384** (192-bit Grover preimage strength); wallet encryption uses **AES-256-GCM** (128-bit Grover strength); address format embeds `alg_id` for cryptographic agility to **SLH-DSA (FIPS 205)** if lattice assumptions weaken.
   - **[IMPLEMENTED — M4]**: `libp2p 0.57.1` (with `libp2p-quic 0.14.0` patching CVE-2026-61544) dual TCP+Noise & QUIC transport explicitly documented as untrusted for ledger authenticity; every gossiped transaction, BFT proposal, vote, and synced block Quorum Certificate is independently verified with **ML-DSA-87**.
-  - **[IMPLEMENTED — M6]**: Optional NIST FIPS 205 **SLH-DSA** (`SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s` via `fips205 0.5.0` behind `--features slh-dsa`) proving live hash-based cryptographic agility independent of module-lattice assumptions; `proptest` monetary/codec invariants and 6,400+ structured fuzz mutations + 4 `cargo-fuzz` harnesses under `fuzz/`.
+  - **[IMPLEMENTED — M6 / Hardening]**: NIST FIPS 205 **SLH-DSA** (`SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s` via `fips205 0.5.0`, active by default) powering native **Hybrid Quantum Vaults** (`ML-DSA-87 + SLH-DSA` dual-signature + timelock) independent of module-lattice assumptions; `proptest` monetary/codec invariants and 6,400+ structured fuzz mutations + 4 `cargo-fuzz` harnesses under `fuzz/`.
   - **[PROPOSED / PLANNED — Future]**: Upstream `libp2p-identity` ML-DSA & hybrid PQ-Noise adoption once standardized; external third-party cryptographic and consensus audits.
 - **Residual Risk**: Harvest-now-decrypt-later against P2P metadata if TCP+Noise is used; theoretical future cryptanalytic break in Module-LWE/ML-DSA (mitigated by algorithm agility toward hash-based SLH-DSA).
 
@@ -43,15 +43,16 @@ We analyze five adversary classes:
 - **Threat**: A block proposer or validator produces invalid state transitions, omits valid fees, signs conflicting blocks at the same height (equivocation), or attempts to steal funds.
 - **Controls**:
   - **[IMPLEMENTED — M2]**: Every full node independently re-executes all transactions, verifies all ML-DSA-87 signatures, checks `tx_merkle_root`, `state_root`, and supply conservation before committing any block. A malicious proposer cannot fabricate balances or forge user transactions.
-  - **[IMPLEMENTED — M4]**: Tendermint BFT requires $\ge \frac{2}{3}n + 1$ distinct ML-DSA-87 Precommit signatures for finality, tolerating up to $f < n/3$ Byzantine validators; equivocation detector captures and verifies cryptographic `EquivocationEvidence` (verified by adversarial 4-node tests).
-  - **[PROPOSED — Post-M4]**: On-chain bonded Proof-of-Stake slashing of equivocating validators.
+  - **[IMPLEMENTED — M4 / Hardening]**: Tendermint BFT requires $\ge \frac{2}{3}n + 1$ distinct ML-DSA-87 Precommit signatures for finality (persisted durably in `redb` `BLOCK_QCS`), tolerating up to $f < n/3$ Byzantine validators; equivocation detector captures and verifies cryptographic `EquivocationEvidence` bridged directly into on-chain PoS **20% slashing + permanent jailing** (`verify_and_slash_equivocation`) and dynamic epoch validator rotation (`--epoch-length`).
+  - **[PROPOSED — Future]**: Wire-level on-chain transaction submission for live PoS delegation/slashing from external clients.
 - **Residual Risk**: In M2/M3 single-node mode there is no BFT quorum (explicitly documented as dev/single-node mode); if $\ge 1/3$ validators collude in M4, liveness halts, and if $\ge 2/3$ collude, safety can be violated.
 
 ### T4. Sybil Attacks
 - **Threat**: Attacker spins up thousands of cheap virtual nodes to dominate peer tables, flood gossip, or influence consensus.
 - **Controls**:
   - **[IMPLEMENTED — M2]**: Consensus participation is **not** determined by IP count or libp2p peer count.
-  - **[PROPOSED / PLANNED — M4]**: Tendermint BFT voting power is bound strictly to registered validator ML-DSA-87 keys (genesis validator set in M4 testnet; bonded stake weight in proposed PoS). Libp2p connection limits per IP/subnet and Gossipsub peer scoring limit Sybil flooding.
+  - **[IMPLEMENTED — M4 / Hardening]**: Tendermint BFT voting power is bound strictly to registered validator ML-DSA-87 keys (genesis validator set or dynamic on-chain PoS stake rotation via `--epoch-length`). Automatic **strike-based peer banning** (`allow_block_list::Behaviour<BlockedPeers>`) disconnects and blocks peers spamming malformed gossip or invalid ML-DSA-87 signatures.
+  - **[PROPOSED / PLANNED — Future]**: Per-subnet connection quotas and full Gossipsub peer-score tuning across WAN deployments.
 - **Residual Risk**: Unpermissioned gossip peers can still consume bandwidth until rate-limited or disconnected.
 
 ### T5. Network Partitioning
@@ -64,7 +65,8 @@ We analyze five adversary classes:
 ### T6. Eclipse Attacks
 - **Threat**: Attacker surrounds a target node with malicious peers to hide the canonical chain or feed stale state.
 - **Controls**:
-  - **[PROPOSED / PLANNED — M4]**: Diverse outbound peer selection across distinct subnets/bootnodes, reserved outbound slots vs inbound slots, Kademlia bucket diversity, and mandatory ML-DSA-87 Quorum Certificate verification on synced blocks (so eclipsed peers cannot fabricate finalized blocks without $> 2/3$ validator keys).
+  - **[IMPLEMENTED — Hardening]**: **Kademlia DHT** peer discovery (`libp2p-kad` on `/eleva/v1/kad/1.0.0`), automatic peer banning on malformed/forged payloads, and mandatory ML-DSA-87 Quorum Certificate verification on synced blocks (so eclipsed peers cannot fabricate finalized blocks without $> 2/3$ validator keys).
+  - **[PROPOSED / PLANNED — Future]**: Strict ASN/subnet outbound diversity quotas and multi-region seed bootnode infrastructure.
 - **Residual Risk**: An eclipsed node cannot forge finality, but can be starved of new blocks (liveness/freshness attack) unless connected to at least one honest peer.
 
 ### T7. Transaction Replay
@@ -79,15 +81,16 @@ We analyze five adversary classes:
 - **Threat**: Double-finalization, lock-violation, timestamp manipulation, or long-range history rewrite.
 - **Controls**:
   - **[IMPLEMENTED — M2]**: Monotonic block heights, parent hash chaining via SHA-384, monotonic timestamps, and strict proposer signature verification.
-  - **[PROPOSED / PLANNED — M4]**: Standard Tendermint BFT locking/polka rules (arXiv:1807.04938), bounded block timestamp skew, and persisted consensus WAL (`height`/`round`/`step`/signed votes) preventing accidental self-equivocation across node restarts.
-  - **[PROPOSED — Post-M4]**: Weak-subjectivity checkpoints & unbonding periods for long-range PoS protection.
+  - **[IMPLEMENTED — M4 / Hardening]**: Standard Tendermint BFT locking/polka rules (arXiv:1807.04938), fsynced SHA-384-authenticated **`bft.wal`** crash-safe anti-double-sign log preventing accidental self-equivocation across node restarts (fail-closed on corruption/truncation), durable `BLOCK_QCS` persistence, and configurable PoS unbonding periods.
+  - **[PROPOSED — Future]**: Weak-subjectivity checkpoints for long-range PoS protection.
 
 ### T9. Denial of Service (DoS)
 - **Threat**: Because ML-DSA-87 transactions are ~7.4 KB and signature verification is heavier than Ed25519, attackers may flood invalid signatures, send huge length prefixes to trigger OOM, bloat blocks, or spam zero-fee transactions.
 - **Controls**:
   - **[IMPLEMENTED — M1/M2]**: Pre-allocation length bounds in ECBE decoder (`MAX_TX_BYTES = 16 KiB`, `MAX_MEMO_BYTES = 128 B`, `MAX_BLOCK_BYTES = 2 MiB`, `MAX_BLOCK_TXS = 256`); cheap structural/address/fee/nonce checks execute **before** expensive ML-DSA-87 signature verification; mandatory configurable `min_tx_fee`.
   - **[IMPLEMENTED — M3]**: Mempool hard byte (`32 MiB`) and count (`4,096`) caps, per-sender queued tx cap (`32`), cumulative queued balance checks, >=10% Replace-By-Fee anti-spam threshold, lowest-fee tail eviction, Axum 64 KiB HTTP body-size cap, sliding-window write rate limiter, and per-address testnet faucet cooldown.
-  - **[PROPOSED / PLANNED — M4]**: Gossipsub peer scoring & P2P message size cap.
+  - **[IMPLEMENTED — Hardening]**: P2P message size caps + automatic **strike-based peer banning** (`max_peer_strikes = 3`) in `eleva-network` & `elevad` when peers flood invalid ML-DSA-87 gossip transactions or consensus frames.
+  - **[PROPOSED / PLANNED — Future]**: Full Gossipsub explicit peer-scoring calibration under live WAN load.
 
 ### T10. Integer Overflow & Underflow
 - **Threat**: Wrapping arithmetic on balances, `amount + fee`, `nonce + 1`, or supply totals causes negative balances, free money, or nonce wraparound.
@@ -110,11 +113,11 @@ We analyze five adversary classes:
     1. Secret keys (`4,896 B`) and seeds (`32 B`) wrapped in `Zeroizing` buffers wiped on drop.
     2. Custom `Debug` implementations strictly redact all secret fields (`"<REDACTED>"`); unit tests assert secret bytes never appear in formatted output.
     3. Keystore encrypted at rest using **Argon2id** (`64 MiB`, `t=3`, `p=1`) + **AES-256-GCM** with fresh OS CSPRNG salt and 96-bit nonce.
-  - **[IMPLEMENTED — M5]**: Tauri v2 desktop wallet (`apps/wallet/`) performs all BIP-39 generation, HKDF-SHA384 derivation, Argon2id+AES-256-GCM vault decryption, and ML-DSA-87 signing exclusively inside the Rust backend (`Zeroizing` memory wiped on lock); private keys never cross IPC to the frontend UI, verified by automated secret-leakage tests (`8/8` passing), and a mandatory confirmation modal displays exact recipient, amount, fee, nonce, `chain_id`, and `ML-DSA-87` badge before signing.
+  - **[IMPLEMENTED — M5 / Hardening]**: Tauri v2 desktop wallet (`apps/wallet/`) performs all BIP-39 generation, HKDF-SHA384 derivation, Argon2id+AES-256-GCM vault decryption, and ML-DSA-87 signing exclusively inside the Rust backend (`Zeroizing` memory wiped on lock); private keys never cross IPC to the frontend UI, verified by automated secret-leakage tests (**9/9** passing), a mandatory confirmation modal displays exact recipient, amount, fee, nonce, `chain_id`, and `ML-DSA-87` badge before signing, and a **Rust-enforced idle auto-lock timer** (default 5 min, configurable 30–3600s, never disableable) automatically wipes keys after inactivity.
 - **Residual Risk**: Compromised host OS / root malware / physical cold-boot attacks can always inspect active process memory; hardware wallet / HSM signing is a future enhancement.
 
 ### T13. Dependency Supply-Chain Attacks
 - **Threat**: Compromised crates.io or npm package introduces key exfiltration or subtle cryptographic weakening.
 - **Controls**:
   - **[IMPLEMENTED — M0/M1]**: Minimal, well-known crate set; exact pinned versions in `Cargo.toml` + committed `Cargo.lock` and `rust-toolchain.toml`; avoiding unnecessary C/C++ native build scripts (`redb` + pure-Rust `fips204` instead of C++ RocksDB / `liboqs`); differential verification across two independent FIPS 204 crates (`fips204` vs `ml-dsa`).
-  - **[PROPOSED / PLANNED — M6]**: Automated `cargo audit` / `cargo deny` vulnerability & license checks in verification workflow; `npm ci` with committed `package-lock.json` for M5 apps.
+  - **[IMPLEMENTED — CI / Hardening]**: Automated GitHub Actions CI + **`cargo-audit`** RustSec vulnerability scanning on both root `Cargo.lock` and `apps/wallet/src-tauri/Cargo.lock` (0 known vulnerabilities across 500+ transitive packages), plus `npm ci` with committed lockfiles for `apps/explorer` and `apps/wallet`.

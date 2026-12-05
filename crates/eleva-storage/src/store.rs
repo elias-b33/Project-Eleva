@@ -1,12 +1,259 @@
 use crate::error::StorageError;
 use eleva_core::{
-    AccountState, Block, CanonicalCodec, CoreError, Decoder, Encoder, Transaction, WorldState,
+    AccountState, Block, CanonicalCodec, CoreError, Decoder, Encoder, HybridVault,
+    MAX_SUPPLY_ATOMIC, StakingConfig, StakingState, Transaction, UnbondingEntry, ValidatorStake,
+    VestingSchedule, WorldState,
 };
-use eleva_crypto::{Address, Hash384};
+use eleva_crypto::{ADDRESS_RAW_LEN, Address, CryptoError, Hash384, PublicKey};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Canonical schema version for persisted [`ChainMetadata`] records.
 const CHAIN_META_VERSION_V1: u8 = 1;
+
+/// Anti-DoS upper bound on canonical serialized BFT QuorumCertificate payloads (2 MiB).
+pub const MAX_QC_BYTES: usize = 2 * 1024 * 1024;
+
+/// Anti-DoS upper bound on delegator entries per validator record.
+pub const MAX_DELEGATORS_PER_VALIDATOR: usize = 1_000_000;
+
+/// Validates size bounds for opaque canonical ECBE `QuorumCertificate` bytes.
+pub(crate) fn validate_qc_bytes(qc_bytes: &[u8]) -> Result<(), CoreError> {
+    if qc_bytes.is_empty() {
+        return Err(CoreError::Encoding(
+            "quorum certificate bytes cannot be empty".into(),
+        ));
+    }
+    if qc_bytes.len() > MAX_QC_BYTES {
+        return Err(CoreError::SizeLimitExceeded {
+            field: "block_qc",
+            actual: qc_bytes.len(),
+            max: MAX_QC_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Canonical ECBE encoder for [`ValidatorStake`] into an existing [`Encoder`].
+///
+/// Enforces non-zero addresses, exact public-key-to-address binding, supply cap bounds,
+/// and exact `sum(delegators) == delegated_stake` accounting before encoding.
+pub fn encode_validator_stake(
+    validator: &ValidatorStake,
+    enc: &mut Encoder,
+) -> Result<(), CoreError> {
+    if validator.address.is_zero() {
+        return Err(CoreError::Crypto(CryptoError::InvalidAddress(
+            "validator address cannot be zero".into(),
+        )));
+    }
+    let alg = validator.address.algorithm()?;
+    let pk = PublicKey::from_bytes(alg, validator.pubkey_bytes.clone())?;
+    if Address::from_public_key(&pk) != validator.address {
+        return Err(CoreError::ValidatorAddressMismatch);
+    }
+
+    let total_stake = validator.total_stake()?;
+    if total_stake > MAX_SUPPLY_ATOMIC {
+        return Err(CoreError::SupplyCapExceeded {
+            attempted: total_stake as u128,
+            max_supply: MAX_SUPPLY_ATOMIC,
+        });
+    }
+    if validator.slashed_total > MAX_SUPPLY_ATOMIC {
+        return Err(CoreError::SupplyCapExceeded {
+            attempted: validator.slashed_total as u128,
+            max_supply: MAX_SUPPLY_ATOMIC,
+        });
+    }
+    if validator.delegators.len() > MAX_DELEGATORS_PER_VALIDATOR {
+        return Err(CoreError::SizeLimitExceeded {
+            field: "validator.delegators",
+            actual: validator.delegators.len(),
+            max: MAX_DELEGATORS_PER_VALIDATOR,
+        });
+    }
+
+    let mut delegator_sum: u128 = 0;
+    for (delegator, &amt) in &validator.delegators {
+        if delegator.is_zero() {
+            return Err(CoreError::Crypto(CryptoError::InvalidAddress(
+                "delegator address cannot be zero".into(),
+            )));
+        }
+        delegator_sum = delegator_sum
+            .checked_add(amt as u128)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+    }
+    if delegator_sum != validator.delegated_stake as u128 {
+        return Err(CoreError::SupplyInvariantViolated {
+            expected: validator.delegated_stake as u128,
+            actual: delegator_sum,
+        });
+    }
+
+    enc.write_fixed(validator.address.as_bytes());
+    enc.write_bytes(&validator.pubkey_bytes)?;
+    enc.write_u64(validator.self_stake);
+    enc.write_u64(validator.delegated_stake);
+    enc.write_u8(u8::from(validator.jailed));
+    enc.write_u64(validator.slashed_total);
+    let count = u32::try_from(validator.delegators.len())
+        .map_err(|_| CoreError::Encoding("delegator count exceeds u32".into()))?;
+    enc.write_u32(count);
+    for (delegator, &amt) in &validator.delegators {
+        enc.write_fixed(delegator.as_bytes());
+        enc.write_u64(amt);
+    }
+    Ok(())
+}
+
+/// Strict bounds-checked canonical ECBE decoder for [`ValidatorStake`].
+pub fn decode_validator_stake(dec: &mut Decoder<'_>) -> Result<ValidatorStake, CoreError> {
+    let addr_raw = dec.read_fixed::<ADDRESS_RAW_LEN>("validator.address")?;
+    let address = Address::from_raw_bytes(addr_raw, false)?;
+    let alg = address.algorithm()?;
+    let expected_pk_len = alg.expected_pubkey_len()?;
+    let pubkey_bytes = dec.read_bytes("validator.pubkey_bytes", expected_pk_len)?;
+    let pk = PublicKey::from_bytes(alg, pubkey_bytes.clone())?;
+    if Address::from_public_key(&pk) != address {
+        return Err(CoreError::ValidatorAddressMismatch);
+    }
+
+    let self_stake = dec.read_u64("validator.self_stake")?;
+    let delegated_stake = dec.read_u64("validator.delegated_stake")?;
+    let jailed_byte = dec.read_u8("validator.jailed")?;
+    let jailed = match jailed_byte {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(CoreError::Encoding(format!(
+                "invalid validator.jailed boolean byte: {other}"
+            )));
+        }
+    };
+    let slashed_total = dec.read_u64("validator.slashed_total")?;
+    if slashed_total > MAX_SUPPLY_ATOMIC {
+        return Err(CoreError::SupplyCapExceeded {
+            attempted: slashed_total as u128,
+            max_supply: MAX_SUPPLY_ATOMIC,
+        });
+    }
+
+    let delegator_count = dec.read_u32("validator.delegators.len")? as usize;
+    if delegator_count > MAX_DELEGATORS_PER_VALIDATOR {
+        return Err(CoreError::SizeLimitExceeded {
+            field: "validator.delegators",
+            actual: delegator_count,
+            max: MAX_DELEGATORS_PER_VALIDATOR,
+        });
+    }
+    let min_bytes = delegator_count
+        .checked_mul(ADDRESS_RAW_LEN + 8)
+        .ok_or(CoreError::ArithmeticOverflow)?;
+    if min_bytes > dec.remaining() {
+        return Err(CoreError::UnexpectedEof("validator.delegators"));
+    }
+
+    let mut delegators = BTreeMap::new();
+    let mut prev_delegator: Option<Address> = None;
+    let mut delegator_sum: u128 = 0;
+    for _ in 0..delegator_count {
+        let del_raw = dec.read_fixed::<ADDRESS_RAW_LEN>("validator.delegator.address")?;
+        let del_addr = Address::from_raw_bytes(del_raw, false)?;
+        if let Some(prev) = prev_delegator
+            && del_addr <= prev
+        {
+            return Err(CoreError::Encoding(
+                "validator delegators must be strictly ascending and unique".into(),
+            ));
+        }
+        prev_delegator = Some(del_addr);
+        let amt = dec.read_u64("validator.delegator.amount")?;
+        delegator_sum = delegator_sum
+            .checked_add(amt as u128)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        delegators.insert(del_addr, amt);
+    }
+
+    if delegator_sum != delegated_stake as u128 {
+        return Err(CoreError::SupplyInvariantViolated {
+            expected: delegated_stake as u128,
+            actual: delegator_sum,
+        });
+    }
+
+    let validator = ValidatorStake {
+        address,
+        pubkey_bytes,
+        self_stake,
+        delegated_stake,
+        delegators,
+        jailed,
+        slashed_total,
+    };
+    let total_stake = validator.total_stake()?;
+    if total_stake > MAX_SUPPLY_ATOMIC {
+        return Err(CoreError::SupplyCapExceeded {
+            attempted: total_stake as u128,
+            max_supply: MAX_SUPPLY_ATOMIC,
+        });
+    }
+    Ok(validator)
+}
+
+/// Encodes a [`ValidatorStake`] into standalone canonical ECBE bytes.
+pub fn encode_validator_stake_canonical(validator: &ValidatorStake) -> Result<Vec<u8>, CoreError> {
+    let mut enc = Encoder::new();
+    encode_validator_stake(validator, &mut enc)?;
+    Ok(enc.into_bytes())
+}
+
+/// Decodes a [`ValidatorStake`] from standalone canonical ECBE bytes (rejecting trailing bytes).
+pub fn decode_validator_stake_canonical(bytes: &[u8]) -> Result<ValidatorStake, CoreError> {
+    let mut dec = Decoder::new(bytes);
+    let value = decode_validator_stake(&mut dec)?;
+    dec.finish()?;
+    Ok(value)
+}
+
+/// Encodes an [`UnbondingEntry`] into canonical ECBE bytes after validating non-zero addresses.
+pub fn encode_unbonding_entry_canonical(entry: &UnbondingEntry) -> Result<Vec<u8>, CoreError> {
+    if entry.delegator.is_zero() || entry.validator.is_zero() {
+        return Err(CoreError::Crypto(CryptoError::InvalidAddress(
+            "unbonding entry addresses cannot be zero".into(),
+        )));
+    }
+    if entry.amount > MAX_SUPPLY_ATOMIC {
+        return Err(CoreError::SupplyCapExceeded {
+            attempted: entry.amount as u128,
+            max_supply: MAX_SUPPLY_ATOMIC,
+        });
+    }
+    entry.encode_canonical()
+}
+
+/// Decodes an [`UnbondingEntry`] from canonical ECBE bytes (rejecting trailing bytes).
+pub fn decode_unbonding_entry_canonical(bytes: &[u8]) -> Result<UnbondingEntry, CoreError> {
+    let entry = UnbondingEntry::decode_canonical(bytes)?;
+    if entry.amount > MAX_SUPPLY_ATOMIC {
+        return Err(CoreError::SupplyCapExceeded {
+            attempted: entry.amount as u128,
+            max_supply: MAX_SUPPLY_ATOMIC,
+        });
+    }
+    Ok(entry)
+}
+
+/// Encodes a [`StakingConfig`] into canonical ECBE bytes.
+pub fn encode_staking_config_canonical(config: &StakingConfig) -> Result<Vec<u8>, CoreError> {
+    config.encode_canonical()
+}
+
+/// Decodes a [`StakingConfig`] from canonical ECBE bytes (rejecting trailing bytes).
+pub fn decode_staking_config_canonical(bytes: &[u8]) -> Result<StakingConfig, CoreError> {
+    StakingConfig::decode_canonical(bytes)
+}
 
 /// Authoritative chain metadata persisted atomically alongside blocks and world state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +361,22 @@ pub trait LedgerStore {
         &self,
         expected_genesis_hash: Option<Hash384>,
     ) -> Result<ChainMetadata, StorageError>;
+    fn put_block_qc(&self, height: u64, qc_bytes: &[u8]) -> Result<(), StorageError>;
+    fn get_block_qc(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError>;
+    fn list_hybrid_vaults(&self) -> Result<Vec<HybridVault>, StorageError>;
+    fn get_hybrid_vault(&self, vault_id: &Hash384) -> Result<Option<HybridVault>, StorageError>;
+    fn get_vesting_schedule(
+        &self,
+        beneficiary: &Address,
+    ) -> Result<Option<VestingSchedule>, StorageError>;
+    fn load_staking_state(&self) -> Result<StakingState, StorageError>;
+    fn commit_state_snapshot(
+        &self,
+        tip_block: &Block,
+        state: &WorldState,
+        meta: &ChainMetadata,
+        tip_qc_bytes: Option<&[u8]>,
+    ) -> Result<(), StorageError>;
 }
 
 impl<S: LedgerStore + ?Sized> LedgerStore for &S {
@@ -178,6 +441,43 @@ impl<S: LedgerStore + ?Sized> LedgerStore for &S {
         expected_genesis_hash: Option<Hash384>,
     ) -> Result<ChainMetadata, StorageError> {
         (**self).verify_integrity(expected_genesis_hash)
+    }
+
+    fn put_block_qc(&self, height: u64, qc_bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).put_block_qc(height, qc_bytes)
+    }
+
+    fn get_block_qc(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        (**self).get_block_qc(height)
+    }
+
+    fn list_hybrid_vaults(&self) -> Result<Vec<HybridVault>, StorageError> {
+        (**self).list_hybrid_vaults()
+    }
+
+    fn get_hybrid_vault(&self, vault_id: &Hash384) -> Result<Option<HybridVault>, StorageError> {
+        (**self).get_hybrid_vault(vault_id)
+    }
+
+    fn get_vesting_schedule(
+        &self,
+        beneficiary: &Address,
+    ) -> Result<Option<VestingSchedule>, StorageError> {
+        (**self).get_vesting_schedule(beneficiary)
+    }
+
+    fn load_staking_state(&self) -> Result<StakingState, StorageError> {
+        (**self).load_staking_state()
+    }
+
+    fn commit_state_snapshot(
+        &self,
+        tip_block: &Block,
+        state: &WorldState,
+        meta: &ChainMetadata,
+        tip_qc_bytes: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        (**self).commit_state_snapshot(tip_block, state, meta, tip_qc_bytes)
     }
 }
 
@@ -244,11 +544,50 @@ impl<S: LedgerStore + ?Sized> LedgerStore for Arc<S> {
     ) -> Result<ChainMetadata, StorageError> {
         (**self).verify_integrity(expected_genesis_hash)
     }
+
+    fn put_block_qc(&self, height: u64, qc_bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).put_block_qc(height, qc_bytes)
+    }
+
+    fn get_block_qc(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        (**self).get_block_qc(height)
+    }
+
+    fn list_hybrid_vaults(&self) -> Result<Vec<HybridVault>, StorageError> {
+        (**self).list_hybrid_vaults()
+    }
+
+    fn get_hybrid_vault(&self, vault_id: &Hash384) -> Result<Option<HybridVault>, StorageError> {
+        (**self).get_hybrid_vault(vault_id)
+    }
+
+    fn get_vesting_schedule(
+        &self,
+        beneficiary: &Address,
+    ) -> Result<Option<VestingSchedule>, StorageError> {
+        (**self).get_vesting_schedule(beneficiary)
+    }
+
+    fn load_staking_state(&self) -> Result<StakingState, StorageError> {
+        (**self).load_staking_state()
+    }
+
+    fn commit_state_snapshot(
+        &self,
+        tip_block: &Block,
+        state: &WorldState,
+        meta: &ChainMetadata,
+        tip_qc_bytes: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        (**self).commit_state_snapshot(tip_block, state, meta, tip_qc_bytes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eleva_core::BASE_UNITS_PER_ELV;
+    use eleva_crypto::{KeyPair, SignatureAlgorithm};
 
     #[test]
     fn chain_metadata_canonical_roundtrip_and_strict_decode() {
@@ -303,5 +642,74 @@ mod tests {
             Err(CoreError::UnexpectedEof(_))
         ));
     }
-}
 
+    #[test]
+    fn staking_codecs_canonical_roundtrip_and_strict_validation() {
+        let val_kp = KeyPair::from_seed(SignatureAlgorithm::MlDsa87, &[0x41; 32]).expect("val kp");
+        let del1_kp =
+            KeyPair::from_seed(SignatureAlgorithm::MlDsa87, &[0x42; 32]).expect("del1 kp");
+        let del2_kp =
+            KeyPair::from_seed(SignatureAlgorithm::MlDsa87, &[0x43; 32]).expect("del2 kp");
+
+        let val_addr = Address::from_public_key(val_kp.public_key());
+        let del1 = Address::from_public_key(del1_kp.public_key());
+        let del2 = Address::from_public_key(del2_kp.public_key());
+
+        let mut delegators = BTreeMap::new();
+        delegators.insert(del1, 3_000 * BASE_UNITS_PER_ELV);
+        delegators.insert(del2, 7_000 * BASE_UNITS_PER_ELV);
+
+        let validator = ValidatorStake {
+            address: val_addr,
+            pubkey_bytes: val_kp.public_key().as_bytes().to_vec(),
+            self_stake: 20_000 * BASE_UNITS_PER_ELV,
+            delegated_stake: 10_000 * BASE_UNITS_PER_ELV,
+            delegators,
+            jailed: true,
+            slashed_total: 500 * BASE_UNITS_PER_ELV,
+        };
+
+        let encoded_val = encode_validator_stake_canonical(&validator).expect("encode validator");
+        let decoded_val =
+            decode_validator_stake_canonical(&encoded_val).expect("decode validator");
+        assert_eq!(decoded_val, validator);
+
+        // Trailing bytes rejected.
+        let mut with_trailing = encoded_val.clone();
+        with_trailing.push(0xFF);
+        assert!(matches!(
+            decode_validator_stake_canonical(&with_trailing),
+            Err(CoreError::TrailingBytes(1))
+        ));
+
+        // Invalid boolean byte for `jailed` rejected.
+        let mut bad_bool = encoded_val;
+        let jailed_offset = ADDRESS_RAW_LEN + 4 + val_kp.public_key().as_bytes().len() + 8 + 8;
+        bad_bool[jailed_offset] = 2;
+        assert!(matches!(
+            decode_validator_stake_canonical(&bad_bool),
+            Err(CoreError::Encoding(_))
+        ));
+
+        // UnbondingEntry canonical roundtrip.
+        let unbonding = UnbondingEntry {
+            delegator: del1,
+            validator: val_addr,
+            amount: 1_500 * BASE_UNITS_PER_ELV,
+            release_height: 150,
+        };
+        let encoded_u = encode_unbonding_entry_canonical(&unbonding).expect("encode unbonding");
+        let decoded_u = decode_unbonding_entry_canonical(&encoded_u).expect("decode unbonding");
+        assert_eq!(decoded_u, unbonding);
+
+        // StakingConfig canonical roundtrip.
+        let cfg = StakingConfig {
+            min_validator_stake: 5_000 * BASE_UNITS_PER_ELV,
+            unbonding_blocks: 42,
+            equivocation_slash_bps: 2_500,
+        };
+        let encoded_cfg = encode_staking_config_canonical(&cfg).expect("encode staking config");
+        let decoded_cfg = decode_staking_config_canonical(&encoded_cfg).expect("decode config");
+        assert_eq!(decoded_cfg, cfg);
+    }
+}

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   AlertTriangle,
   Check,
+  Clock,
   Copy,
   Download,
   Eye,
@@ -11,21 +12,38 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
-import { walletApi } from "../api";
+import {
+  formatAutoLockLong,
+  formatIdleRemaining,
+  walletApi,
+} from "../api";
 import type {
   EncryptedBackupResponse,
   PublicAccountInfo,
   WalletStatus,
 } from "../types";
 
+const AUTO_LOCK_PRESETS: ReadonlyArray<{
+  secs: number;
+  label: string;
+  tier: string;
+}> = [
+  { secs: 60, label: "1 min", tier: "Strict" },
+  { secs: 300, label: "5 min", tier: "Default" },
+  { secs: 900, label: "15 min", tier: "Standard" },
+  { secs: 1800, label: "30 min", tier: "Extended" },
+];
+
 interface BackupSecurityPanelProps {
   status: WalletStatus;
   account: PublicAccountInfo;
+  onStatusChange: (next: WalletStatus) => void;
 }
 
 export const BackupSecurityPanel: React.FC<BackupSecurityPanelProps> = ({
   status,
   account,
+  onStatusChange,
 }) => {
   const [backupPassword, setBackupPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -34,6 +52,29 @@ export const BackupSecurityPanel: React.FC<BackupSecurityPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [backup, setBackup] = useState<EncryptedBackupResponse | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
+
+  const [timeoutBusy, setTimeoutBusy] = useState(false);
+  const [timeoutError, setTimeoutError] = useState<string | null>(null);
+  const [timeoutSaved, setTimeoutSaved] = useState<string | null>(null);
+
+  const handleSelectAutoLock = async (secs: number) => {
+    setTimeoutError(null);
+    setTimeoutSaved(null);
+    setTimeoutBusy(true);
+    try {
+      const updated = await walletApi.setAutoLockTimeout(secs);
+      onStatusChange(updated);
+      if (updated.unlocked) {
+        setTimeoutSaved(
+          `Auto-lock timeout updated to ${formatAutoLockLong(updated.auto_lock_secs)}.`
+        );
+      }
+    } catch (err) {
+      setTimeoutError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTimeoutBusy(false);
+    }
+  };
 
   const handleExport = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,6 +133,64 @@ export const BackupSecurityPanel: React.FC<BackupSecurityPanelProps> = ({
         <span className="pill pill-emerald">
           <Lock size={12} /> Rust-Only Key Isolation
         </span>
+      </div>
+
+      {/* Auto-Lock Security Timer */}
+      <div className="card stack-md">
+        <div className="row-between">
+          <div>
+            <h3>Auto-Lock Security Timer</h3>
+            <p className="text-xs muted">
+              Automatically locks the vault and wipes in-memory ML-DSA-87 secret keys after
+              inactivity. Enforced strictly by the Rust backend (30s–60m; cannot be disabled).
+            </p>
+          </div>
+          <span className="pill pill-cyan mono">
+            <Clock size={12} />
+            Active: {formatAutoLockLong(status.auto_lock_secs)}
+            {status.idle_remaining_secs !== null
+              ? ` · ${formatIdleRemaining(status.idle_remaining_secs)} left`
+              : ""}
+          </span>
+        </div>
+
+        <div
+          className="timeout-preset-grid"
+          role="radiogroup"
+          aria-label="Automatic idle lock timeout"
+        >
+          {AUTO_LOCK_PRESETS.map((preset) => {
+            const selected = status.auto_lock_secs === preset.secs;
+            return (
+              <button
+                key={preset.secs}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                disabled={timeoutBusy}
+                className={`timeout-preset-btn ${selected ? "selected" : ""}`}
+                onClick={() => void handleSelectAutoLock(preset.secs)}
+              >
+                <span className="timeout-preset-label">{preset.label}</span>
+                <span className="text-xs muted">{preset.tier}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {timeoutError && (
+          <div className="alert alert-danger">
+            <AlertTriangle size={16} />
+            <span>{timeoutError}</span>
+          </div>
+        )}
+
+        {timeoutSaved && (
+          <div className="alert alert-success">
+            <ShieldCheck size={16} />
+            <span>{timeoutSaved}</span>
+          </div>
+        )}
       </div>
 
       {/* Encrypted Keystore Export */}
@@ -220,7 +319,10 @@ export const BackupSecurityPanel: React.FC<BackupSecurityPanelProps> = ({
           </div>
           <div className="kv-item">
             <span className="label-caps">In-Memory Key Hygiene</span>
-            <span>Rust-only Zeroizing memory wiped immediately on lock</span>
+            <span>
+              Rust-only Zeroizing memory wiped on manual or idle lock (
+              {formatAutoLockLong(status.auto_lock_secs)})
+            </span>
           </div>
           <div className="kv-item">
             <span className="label-caps">Encrypted Vault Location</span>

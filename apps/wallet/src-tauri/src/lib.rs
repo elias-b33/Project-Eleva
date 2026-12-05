@@ -85,6 +85,19 @@ fn lock_wallet(state: State<'_, AppState>) -> Result<WalletStatus, String> {
 }
 
 #[tauri::command]
+fn set_auto_lock_timeout(state: State<'_, AppState>, secs: u64) -> Result<WalletStatus, String> {
+    state
+        .wallet
+        .set_auto_lock_timeout(secs)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn touch_wallet_activity(state: State<'_, AppState>) -> Result<WalletStatus, String> {
+    state.wallet.touch_activity().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn add_account(
     state: State<'_, AppState>,
     label: Option<String>,
@@ -293,6 +306,8 @@ pub fn run() {
             recover_wallet,
             unlock_wallet,
             lock_wallet,
+            set_auto_lock_timeout,
+            touch_wallet_activity,
             add_account,
             set_network,
             export_encrypted_backup,

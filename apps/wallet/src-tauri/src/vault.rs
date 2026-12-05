@@ -6,7 +6,8 @@
 //!   AES-256-GCM vault encryption, and NIST FIPS 204 ML-DSA-87 signing execute strictly
 //!   inside this module.
 //! - Private keys and master seeds are held exclusively in `Zeroizing` memory inside
-//!   `Mutex<VaultRuntimeState>` and wiped immediately on `lock_wallet`.
+//!   `Mutex<VaultRuntimeState>` and wiped immediately on manual `lock_wallet` or when the
+//!   Rust-enforced automatic idle lock timeout (`auto_lock_secs`, bounded to 30..=3600s) expires.
 //! - No public DTO returned across Tauri IPC ever contains private key bytes, master
 //!   seeds, or persisted mnemonic phrases (the generated 24-word mnemonic is surfaced
 //!   strictly once during `create_wallet` for offline user backup).
@@ -28,6 +29,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -45,6 +47,15 @@ pub const MAX_INITIAL_ACCOUNTS: u32 = 20;
 
 /// Maximum accounts supported inside a single local wallet vault.
 pub const MAX_VAULT_ACCOUNTS: usize = 64;
+
+/// Default automatic idle vault lock timeout in seconds (5 minutes).
+pub const DEFAULT_AUTO_LOCK_SECS: u64 = 300;
+
+/// Minimum allowed automatic idle lock timeout in seconds (auto-lock can never be disabled).
+pub const MIN_AUTO_LOCK_SECS: u64 = 30;
+
+/// Maximum allowed automatic idle lock timeout in seconds (1 hour).
+pub const MAX_AUTO_LOCK_SECS: u64 = 3600;
 
 /// Structured errors produced by wallet vault operations.
 #[derive(Debug, Error)]
@@ -72,6 +83,11 @@ pub enum VaultError {
 
     #[error("invalid RPC URL '{0}': expected an http:// or https:// endpoint")]
     InvalidRpcUrl(String),
+
+    #[error(
+        "invalid auto-lock timeout {0}s: must be between {MIN_AUTO_LOCK_SECS} and {MAX_AUTO_LOCK_SECS} seconds"
+    )]
+    InvalidAutoLockTimeout(u64),
 
     #[error("invalid account index {0}")]
     InvalidAccountIndex(u32),
@@ -131,6 +147,8 @@ pub struct WalletStatus {
     pub account_count: usize,
     pub accounts: Vec<PublicAccountInfo>,
     pub vault_path: String,
+    pub auto_lock_secs: u64,
+    pub idle_remaining_secs: Option<u64>,
 }
 
 /// One-time response from `create_wallet` containing the freshly generated 24-word mnemonic.
@@ -229,6 +247,10 @@ struct SecretVaultPayload {
     mnemonic: String,
 }
 
+fn default_auto_lock_secs() -> u64 {
+    DEFAULT_AUTO_LOCK_SECS
+}
+
 /// On-disk encrypted wallet vault file (`vault.eleva.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EncryptedVaultFile {
@@ -241,6 +263,8 @@ struct EncryptedVaultFile {
     ciphertext_hex: String,
     network: Network,
     rpc_url: String,
+    #[serde(default = "default_auto_lock_secs")]
+    auto_lock_secs: u64,
     accounts: Vec<VaultAccountMetadata>,
 }
 
@@ -279,7 +303,53 @@ impl fmt::Debug for UnlockedVault {
 struct VaultRuntimeState {
     network: Network,
     rpc_url: String,
+    auto_lock_secs: u64,
+    last_activity: Option<Instant>,
     unlocked: Option<UnlockedVault>,
+}
+
+impl VaultRuntimeState {
+    /// Immediately drops & zeroizes all in-memory master seed and ML-DSA-87 secret key material.
+    fn lock(&mut self) {
+        self.unlocked = None;
+        self.last_activity = None;
+    }
+
+    /// Enforces the idle auto-lock timeout evaluated at `now`.
+    /// Returns `true` if the vault was unlocked and automatically locked due to inactivity.
+    fn enforce_idle_timeout_at(&mut self, now: Instant) -> bool {
+        if self.unlocked.is_none() {
+            return false;
+        }
+        let expired = match self.last_activity {
+            Some(last) => {
+                now.saturating_duration_since(last) >= Duration::from_secs(self.auto_lock_secs)
+            }
+            // Fail closed: unlocked vault without an activity timestamp must lock immediately.
+            None => true,
+        };
+        if expired {
+            self.lock();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Computes remaining whole seconds until automatic idle lock, or `None` when locked.
+    fn idle_remaining_secs_at(&self, now: Instant) -> Option<u64> {
+        self.unlocked.as_ref()?;
+        let last = self.last_activity?;
+        let elapsed = now.saturating_duration_since(last);
+        let timeout = Duration::from_secs(self.auto_lock_secs);
+        let remaining = timeout.saturating_sub(elapsed);
+        let secs = if remaining.subsec_nanos() > 0 {
+            remaining.as_secs().saturating_add(1).min(self.auto_lock_secs)
+        } else {
+            remaining.as_secs()
+        };
+        Some(secs)
+    }
 }
 
 /// Thread-safe Rust-only wallet vault manager.
@@ -298,11 +368,17 @@ impl WalletManager {
 
     /// Creates a wallet manager with explicit `KdfParams` (enforcing `MIN_ARGON2_M_COST_KIB`).
     pub fn with_kdf_params(vault_path: PathBuf, kdf_params: KdfParams) -> Self {
-        let (network, rpc_url) = load_vault_file(&vault_path)
+        let (network, rpc_url, auto_lock_secs) = load_vault_file(&vault_path)
             .ok()
             .filter(|v| v.network != Network::MainnetReserved)
-            .map(|v| (v.network, v.rpc_url))
-            .unwrap_or_else(|| (Network::Devnet, DEFAULT_RPC_URL.to_string()));
+            .map(|v| (v.network, v.rpc_url, sanitize_auto_lock_secs(v.auto_lock_secs)))
+            .unwrap_or_else(|| {
+                (
+                    Network::Devnet,
+                    DEFAULT_RPC_URL.to_string(),
+                    DEFAULT_AUTO_LOCK_SECS,
+                )
+            });
 
         Self {
             vault_path,
@@ -310,6 +386,8 @@ impl WalletManager {
             state: Mutex::new(VaultRuntimeState {
                 network,
                 rpc_url,
+                auto_lock_secs,
+                last_activity: None,
                 unlocked: None,
             }),
         }
@@ -323,9 +401,11 @@ impl WalletManager {
         base.join("ElevaWallet").join(VAULT_FILENAME)
     }
 
-    /// Returns public wallet status (never includes secrets).
-    pub fn status(&self) -> Result<WalletStatus, VaultError> {
-        let guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+    fn build_status_locked(
+        &self,
+        guard: &VaultRuntimeState,
+        now: Instant,
+    ) -> Result<WalletStatus, VaultError> {
         let file_opt = if self.vault_path.exists() {
             Some(load_vault_file(&self.vault_path)?)
         } else {
@@ -353,7 +433,80 @@ impl WalletManager {
             account_count,
             accounts,
             vault_path: self.vault_path.display().to_string(),
+            auto_lock_secs: guard.auto_lock_secs,
+            idle_remaining_secs: guard.idle_remaining_secs_at(now),
         })
+    }
+
+    /// Checks idle timeout at `Instant::now()` and locks/zeroizes keys if expired.
+    pub fn enforce_idle_timeout(&self) -> Result<bool, VaultError> {
+        self.enforce_idle_timeout_at(Instant::now())
+    }
+
+    /// Deterministic idle-timeout check evaluated at `now`.
+    /// Returns `true` if the vault was unlocked and automatically locked & zeroized.
+    pub fn enforce_idle_timeout_at(&self, now: Instant) -> Result<bool, VaultError> {
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        Ok(guard.enforce_idle_timeout_at(now))
+    }
+
+    /// Returns public wallet status (never includes secrets), enforcing idle timeout first
+    /// without resetting the inactivity clock.
+    pub fn status(&self) -> Result<WalletStatus, VaultError> {
+        self.status_at(Instant::now())
+    }
+
+    /// Deterministic status check evaluated at `now`.
+    pub fn status_at(&self, now: Instant) -> Result<WalletStatus, VaultError> {
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
+        self.build_status_locked(&guard, now)
+    }
+
+    /// Checks idle expiration first; if still unlocked refreshes `last_activity`, otherwise
+    /// returns `unlocked: false` so the UI immediately transitions to the Lock screen.
+    pub fn touch_activity(&self) -> Result<WalletStatus, VaultError> {
+        self.touch_activity_at(Instant::now())
+    }
+
+    /// Deterministic activity touch evaluated at `now`.
+    pub fn touch_activity_at(&self, now: Instant) -> Result<WalletStatus, VaultError> {
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
+        if guard.unlocked.is_some() {
+            guard.last_activity = Some(now);
+        }
+        self.build_status_locked(&guard, now)
+    }
+
+    /// Configures the automatic idle vault lock timeout (`30..=3600` seconds so auto-lock can
+    /// never be disabled), persists it when a vault file exists, and refreshes activity if unlocked.
+    pub fn set_auto_lock_timeout(&self, secs: u64) -> Result<WalletStatus, VaultError> {
+        self.set_auto_lock_timeout_at(secs, Instant::now())
+    }
+
+    /// Deterministic auto-lock timeout update evaluated at `now`.
+    pub fn set_auto_lock_timeout_at(
+        &self,
+        secs: u64,
+        now: Instant,
+    ) -> Result<WalletStatus, VaultError> {
+        let validated = validate_auto_lock_secs(secs)?;
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        if guard.enforce_idle_timeout_at(now) {
+            return self.build_status_locked(&guard, now);
+        }
+
+        if self.vault_path.exists() {
+            let mut vault_file = load_vault_file(&self.vault_path)?;
+            vault_file.auto_lock_secs = validated;
+            save_vault_file(&self.vault_path, &vault_file)?;
+        }
+        guard.auto_lock_secs = validated;
+        if guard.unlocked.is_some() {
+            guard.last_activity = Some(now);
+        }
+        self.build_status_locked(&guard, now)
     }
 
     /// Generates a brand-new 24-word BIP-39 mnemonic, encrypts the vault to disk using
@@ -379,9 +532,9 @@ impl WalletManager {
             keypair,
         }];
 
-        let rpc_url = {
+        let (rpc_url, auto_lock_secs) = {
             let guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
-            guard.rpc_url.clone()
+            (guard.rpc_url.clone(), guard.auto_lock_secs)
         };
 
         let vault_file = encrypt_vault_file(
@@ -390,6 +543,7 @@ impl WalletManager {
             self.kdf_params,
             network,
             &rpc_url,
+            auto_lock_secs,
             &unlocked_accounts,
         )?;
         save_vault_file(&self.vault_path, &vault_file)?;
@@ -404,6 +558,7 @@ impl WalletManager {
                 hd,
                 accounts: unlocked_accounts,
             });
+            guard.last_activity = Some(Instant::now());
         }
 
         Ok(CreateWalletResponse {
@@ -450,9 +605,9 @@ impl WalletManager {
             });
         }
 
-        let rpc_url = {
+        let (rpc_url, auto_lock_secs) = {
             let guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
-            guard.rpc_url.clone()
+            (guard.rpc_url.clone(), guard.auto_lock_secs)
         };
 
         let vault_file = encrypt_vault_file(
@@ -461,6 +616,7 @@ impl WalletManager {
             self.kdf_params,
             network,
             &rpc_url,
+            auto_lock_secs,
             &unlocked_accounts,
         )?;
         save_vault_file(&self.vault_path, &vault_file)?;
@@ -474,6 +630,7 @@ impl WalletManager {
                 hd,
                 accounts: unlocked_accounts,
             });
+            guard.last_activity = Some(Instant::now());
         }
 
         Ok(public_list)
@@ -530,26 +687,28 @@ impl WalletManager {
         let public_list = public_accounts(&unlocked_accounts, active_network)?;
         guard.network = active_network;
         guard.rpc_url = vault_file.rpc_url;
+        guard.auto_lock_secs = sanitize_auto_lock_secs(vault_file.auto_lock_secs);
         guard.unlocked = Some(UnlockedVault {
             hd,
             accounts: unlocked_accounts,
         });
+        guard.last_activity = Some(Instant::now());
 
         Ok(public_list)
     }
 
     /// Drops and zeroizes all in-memory master seed and ML-DSA-87 secret key material.
     pub fn lock_wallet(&self) -> Result<WalletStatus, VaultError> {
-        {
-            let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
-            guard.unlocked = None;
-        }
-        self.status()
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.lock();
+        self.build_status_locked(&guard, Instant::now())
     }
 
     /// Deterministically derives the next HKDF-SHA384 ML-DSA-87 account and updates vault metadata.
     pub fn add_account(&self, label: Option<String>) -> Result<Vec<PublicAccountInfo>, VaultError> {
+        let now = Instant::now();
         let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
         let network = guard.network;
         let vault = guard.unlocked.as_mut().ok_or(VaultError::Locked)?;
 
@@ -580,7 +739,9 @@ impl WalletManager {
             keypair,
         });
 
-        public_accounts(&vault.accounts, network)
+        let public_list = public_accounts(&vault.accounts, network)?;
+        guard.last_activity = Some(Instant::now());
+        Ok(public_list)
     }
 
     /// Switches between experimental `Devnet` (`delv1...`) and `Testnet` (`telv1...`) plus custom RPC URL,
@@ -588,20 +749,23 @@ impl WalletManager {
     pub fn set_network(&self, network: Network, rpc_url: &str) -> Result<WalletStatus, VaultError> {
         validate_active_network(network)?;
         let normalized_url = normalize_rpc_url(rpc_url)?;
+        let now = Instant::now();
 
-        {
-            let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
-            if self.vault_path.exists() {
-                let mut vault_file = load_vault_file(&self.vault_path)?;
-                vault_file.network = network;
-                vault_file.rpc_url = normalized_url.clone();
-                save_vault_file(&self.vault_path, &vault_file)?;
-            }
-            guard.network = network;
-            guard.rpc_url = normalized_url;
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
+        if self.vault_path.exists() {
+            let mut vault_file = load_vault_file(&self.vault_path)?;
+            vault_file.network = network;
+            vault_file.rpc_url = normalized_url.clone();
+            save_vault_file(&self.vault_path, &vault_file)?;
+        }
+        guard.network = network;
+        guard.rpc_url = normalized_url;
+        if guard.unlocked.is_some() {
+            guard.last_activity = Some(now);
         }
 
-        self.status()
+        self.build_status_locked(&guard, now)
     }
 
     /// Exports an `EncryptedKeystore` JSON backup (Argon2id + AES-256-GCM) for a single account.
@@ -612,7 +776,9 @@ impl WalletManager {
         backup_password: &str,
     ) -> Result<EncryptedBackupResponse, VaultError> {
         validate_password(backup_password)?;
-        let guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let now = Instant::now();
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
         let network = guard.network;
         let vault = guard.unlocked.as_ref().ok_or(VaultError::Locked)?;
         let acct = vault
@@ -636,6 +802,7 @@ impl WalletManager {
             network.hrp_str(),
             acct.index
         );
+        guard.last_activity = Some(Instant::now());
 
         Ok(EncryptedBackupResponse {
             filename,
@@ -646,19 +813,34 @@ impl WalletManager {
         })
     }
 
-    /// Returns the Bech32m address, active network, and RPC URL for an unlocked account index.
-    pub fn account_rpc_context(
+    fn account_rpc_context_inner(
         &self,
         account_index: u32,
+        refresh_activity: bool,
     ) -> Result<(String, Network, String), VaultError> {
-        let guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let now = Instant::now();
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
         let vault = guard.unlocked.as_ref().ok_or(VaultError::Locked)?;
         let acct = vault
             .accounts
             .get(account_index as usize)
             .ok_or(VaultError::InvalidAccountIndex(account_index))?;
         let addr = Address::from_public_key(acct.keypair.public_key()).to_bech32m(guard.network)?;
-        Ok((addr, guard.network, guard.rpc_url.clone()))
+        let res = (addr, guard.network, guard.rpc_url.clone());
+        if refresh_activity {
+            guard.last_activity = Some(now);
+        }
+        Ok(res)
+    }
+
+    /// Returns the Bech32m address, active network, and RPC URL for an unlocked account index.
+    /// Enforces idle timeout without resetting the inactivity clock (safe for background polling).
+    pub fn account_rpc_context(
+        &self,
+        account_index: u32,
+    ) -> Result<(String, Network, String), VaultError> {
+        self.account_rpc_context_inner(account_index, false)
     }
 
     /// Validates transfer parameters against live node state and constructs a human-verifiable
@@ -674,7 +856,7 @@ impl WalletManager {
         account_dto: &RpcAccountDto,
         status_dto: &RpcNetworkStatusDto,
     ) -> Result<TransferConfirmationPreview, VaultError> {
-        let (sender_bech32m, network, _rpc_url) = self.account_rpc_context(account_index)?;
+        let (sender_bech32m, network, _rpc_url) = self.account_rpc_context_inner(account_index, true)?;
 
         if status_dto.network != network || status_dto.chain_id != network.chain_id() {
             return Err(VaultError::NetworkMismatch(format!(
@@ -802,7 +984,9 @@ impl WalletManager {
         nonce: u64,
         memo: &str,
     ) -> Result<(Transaction, String, String, String, String), VaultError> {
-        let guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let now = Instant::now();
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
         let network = guard.network;
         let rpc_url = guard.rpc_url.clone();
         let vault = guard.unlocked.as_ref().ok_or(VaultError::Locked)?;
@@ -850,6 +1034,7 @@ impl WalletManager {
         tx.verify_stateless(network.chain_id(), 0)?;
         let raw_bytes = tx.encode_canonical()?;
         let raw_hex = hex::encode(raw_bytes);
+        guard.last_activity = Some(Instant::now());
 
         Ok((tx, raw_hex, rpc_url, sender_bech32m, canonical_recipient))
     }
@@ -889,6 +1074,21 @@ fn validate_password(password: &str) -> Result<(), VaultError> {
         return Err(VaultError::WeakPassword);
     }
     Ok(())
+}
+
+fn validate_auto_lock_secs(secs: u64) -> Result<u64, VaultError> {
+    if !(MIN_AUTO_LOCK_SECS..=MAX_AUTO_LOCK_SECS).contains(&secs) {
+        return Err(VaultError::InvalidAutoLockTimeout(secs));
+    }
+    Ok(secs)
+}
+
+fn sanitize_auto_lock_secs(secs: u64) -> u64 {
+    if (MIN_AUTO_LOCK_SECS..=MAX_AUTO_LOCK_SECS).contains(&secs) {
+        secs
+    } else {
+        DEFAULT_AUTO_LOCK_SECS
+    }
 }
 
 fn normalize_label(label: Option<&str>, index: u32) -> String {
@@ -942,6 +1142,7 @@ fn encrypt_vault_file(
     kdf_params: KdfParams,
     network: Network,
     rpc_url: &str,
+    auto_lock_secs: u64,
     accounts: &[UnlockedAccount],
 ) -> Result<EncryptedVaultFile, VaultError> {
     let argon_params = kdf_params.validate()?;
@@ -997,6 +1198,7 @@ fn encrypt_vault_file(
         ciphertext_hex: hex::encode(ciphertext),
         network,
         rpc_url: rpc_url.to_string(),
+        auto_lock_secs: sanitize_auto_lock_secs(auto_lock_secs),
         accounts: metadata,
     })
 }
@@ -1444,6 +1646,122 @@ mod tests {
         assert!(matches!(
             mgr.unlock_wallet("tamper-check-pw"),
             Err(VaultError::IntegrityMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn idle_timeout_automatically_locks_and_zeroizes_vault() {
+        let dir = TempDir::new().expect("dir");
+        let mgr = test_manager(&dir);
+
+        mgr.create_wallet("idle-lock-pw-99", Network::Devnet, Some("Primary".into()))
+            .expect("create");
+        let accounts = mgr.add_account(Some("Recipient".into())).expect("add acct");
+
+        // Default auto-lock timeout is 300s (5 minutes) and vault starts unlocked with live countdown.
+        let initial = mgr.status().expect("status");
+        assert!(initial.unlocked);
+        assert_eq!(initial.auto_lock_secs, DEFAULT_AUTO_LOCK_SECS);
+        assert!(initial.idle_remaining_secs.is_some());
+
+        // Bounds enforcement: auto-lock can never be disabled (0) or set outside 30..=3600s.
+        assert!(matches!(
+            mgr.set_auto_lock_timeout(0),
+            Err(VaultError::InvalidAutoLockTimeout(0))
+        ));
+        assert!(matches!(
+            mgr.set_auto_lock_timeout(MIN_AUTO_LOCK_SECS - 1),
+            Err(VaultError::InvalidAutoLockTimeout(29))
+        ));
+        assert!(matches!(
+            mgr.set_auto_lock_timeout(MAX_AUTO_LOCK_SECS + 1),
+            Err(VaultError::InvalidAutoLockTimeout(3601))
+        ));
+
+        // Configure a 60s timeout at deterministic timestamp `t0`.
+        let t0 = Instant::now();
+        let configured = mgr
+            .set_auto_lock_timeout_at(60, t0)
+            .expect("set_auto_lock_timeout_at");
+        assert!(configured.unlocked);
+        assert_eq!(configured.auto_lock_secs, 60);
+        assert_eq!(configured.idle_remaining_secs, Some(60));
+
+        // Mid-window status check reports exact remaining seconds without resetting activity clock.
+        let mid = mgr
+            .status_at(t0 + Duration::from_secs(30))
+            .expect("mid status");
+        assert!(mid.unlocked);
+        assert_eq!(mid.idle_remaining_secs, Some(30));
+
+        // Active user interaction at t0 + 45s resets the inactivity window to a full 60s.
+        let touched = mgr
+            .touch_activity_at(t0 + Duration::from_secs(45))
+            .expect("touch_activity_at");
+        assert!(touched.unlocked);
+        assert_eq!(touched.idle_remaining_secs, Some(60));
+
+        // At t0 + 70s (25s after last touch), vault must remain unlocked.
+        assert!(
+            !mgr.enforce_idle_timeout_at(t0 + Duration::from_secs(70))
+                .expect("enforce mid")
+        );
+
+        // Once elapsed time since last activity reaches 60s (t0 + 105s), vault auto-locks & zeroizes.
+        assert!(
+            mgr.enforce_idle_timeout_at(t0 + Duration::from_secs(105))
+                .expect("enforce expired")
+        );
+
+        // Confirm in-memory UnlockedVault (HdWallet + ML-DSA-87 KeyPairs) was dropped & cleared.
+        {
+            let guard = mgr.state.lock().expect("state lock");
+            assert!(guard.unlocked.is_none());
+            assert!(guard.last_activity.is_none());
+        }
+
+        let locked_status = mgr.status().expect("locked status");
+        assert!(locked_status.initialized);
+        assert!(!locked_status.unlocked);
+        assert!(locked_status.accounts.is_empty());
+        assert_eq!(locked_status.auto_lock_secs, 60);
+        assert_eq!(locked_status.idle_remaining_secs, None);
+
+        // Touching activity while locked must NOT unlock the vault.
+        let still_locked = mgr.touch_activity().expect("touch while locked");
+        assert!(!still_locked.unlocked);
+        assert_eq!(still_locked.idle_remaining_secs, None);
+
+        // Signing and other key-gated operations are strictly rejected until re-unlocked.
+        assert!(matches!(
+            mgr.sign_transfer(0, &accounts[1].address_bech32m, "1", "0.0001", 0, ""),
+            Err(VaultError::Locked)
+        ));
+        assert!(matches!(mgr.add_account(None), Err(VaultError::Locked)));
+        assert!(matches!(
+            mgr.export_encrypted_backup(0, "backup-pass-1234"),
+            Err(VaultError::Locked)
+        ));
+
+        // Re-unlock with password restores accounts, preserves persisted 60s timeout, and allows signing.
+        let restored = mgr.unlock_wallet("idle-lock-pw-99").expect("re-unlock");
+        assert_eq!(restored, accounts);
+        mgr.sign_transfer(0, &accounts[1].address_bech32m, "1", "0.0001", 0, "ok")
+            .expect("sign after re-unlock");
+
+        // Verify `touch_activity_at` also catches an already-expired window before refreshing.
+        let t_after_unlock = {
+            let guard = mgr.state.lock().expect("state lock");
+            guard.last_activity.expect("last_activity after sign")
+        };
+        let expired_touch = mgr
+            .touch_activity_at(t_after_unlock + Duration::from_secs(60))
+            .expect("expired touch");
+        assert!(!expired_touch.unlocked);
+        assert_eq!(expired_touch.idle_remaining_secs, None);
+        assert!(matches!(
+            mgr.sign_transfer(0, &accounts[1].address_bech32m, "1", "0.0001", 1, ""),
+            Err(VaultError::Locked)
         ));
     }
 }

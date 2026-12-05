@@ -1,15 +1,26 @@
 use crate::error::StorageError;
-use crate::store::{ChainMetadata, LedgerStore, TxLocation};
-use eleva_core::{AccountState, Block, CanonicalCodec, CoreError, Transaction, WorldState};
+use crate::store::{
+    ChainMetadata, LedgerStore, TxLocation, decode_staking_config_canonical,
+    decode_unbonding_entry_canonical, decode_validator_stake_canonical,
+    encode_staking_config_canonical, encode_unbonding_entry_canonical,
+    encode_validator_stake_canonical, validate_qc_bytes,
+};
+use eleva_core::{
+    AccountState, Block, CanonicalCodec, CoreError, HybridVault, StakingConfig, StakingState,
+    Transaction, VestingSchedule, WorldState, compute_tx_merkle_root,
+};
 use eleva_crypto::{ADDRESS_RAW_LEN, Address, Hash384};
 use redb::{
-    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
+    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, Table,
+    TableDefinition, WriteTransaction,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// Singleton metadata table storing canonical [`ChainMetadata`] under key `"meta"`.
+/// Singleton metadata table storing canonical [`ChainMetadata`] under key `"meta"`,
+/// [`StakingConfig`] under key `"staking_config"`, and optional fast-sync anchor height
+/// under key `"snapshot_height"`.
 pub const CHAIN_META: TableDefinition<&str, &[u8]> = TableDefinition::new("chain_meta");
 
 /// Primary block table mapping `block_height: u64 -> ECBE canonical Block`.
@@ -30,8 +41,35 @@ pub const ACCOUNT_TX_HISTORY: TableDefinition<&[u8], &[u8]> =
 /// Current world state account table mapping `address[34] -> ECBE canonical AccountState[16]`.
 pub const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
 
+/// Consensus-enforced vesting schedules mapping `beneficiary_address[34] -> ECBE VestingSchedule`.
+pub const VESTING_SCHEDULES: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("vesting_schedules");
+
+/// Dual-assumption Hybrid Quantum Vaults mapping `vault_id[48] -> ECBE HybridVault`.
+pub const HYBRID_VAULTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("hybrid_vaults");
+
+/// Proof-of-Stake validators mapping `validator_address[34] -> ECBE ValidatorStake`.
+pub const STAKING_VALIDATORS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("staking_validators");
+
+/// Pending Proof-of-Stake unbonding queue mapping `index: u64 -> ECBE UnbondingEntry`.
+pub const STAKING_UNBONDINGS: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("staking_unbondings");
+
+/// Processed Byzantine equivocation evidence digests mapping `evidence_hash[48] -> 1u8`.
+pub const STAKING_EVIDENCE: TableDefinition<&[u8], u8> = TableDefinition::new("staking_evidence");
+
+/// Finalized Tendermint BFT Quorum Certificates mapping `block_height: u64 -> raw ECBE QC bytes`.
+pub const BLOCK_QCS: TableDefinition<u64, &[u8]> = TableDefinition::new("block_qcs");
+
 /// Key inside [`CHAIN_META`] storing the chain's authoritative metadata.
 pub const META_KEY: &str = "meta";
+
+/// Key inside [`CHAIN_META`] storing canonical ECBE [`StakingConfig`].
+pub const STAKING_CONFIG_KEY: &str = "staking_config";
+
+/// Key inside [`CHAIN_META`] recording the starting height when initialized via fast-sync snapshot.
+pub const SNAPSHOT_HEIGHT_KEY: &str = "snapshot_height";
 
 /// Fixed composite key byte length for [`ACCOUNT_TX_HISTORY`]: `34 + 8 + 4 = 46`.
 const ACCOUNT_TX_KEY_LEN: usize = ADDRESS_RAW_LEN + 8 + 4;
@@ -88,6 +126,73 @@ fn read_block_by_height_from_txn(
     Ok(Some(Block::decode_canonical(guard.value())?))
 }
 
+fn read_staking_state_from_txn(read_txn: &ReadTransaction) -> Result<StakingState, StorageError> {
+    let config = if let Some(table) = open_table_opt(read_txn, CHAIN_META)? {
+        if let Some(guard) = table.get_owned(STAKING_CONFIG_KEY)? {
+            decode_staking_config_canonical(guard.value())?
+        } else {
+            StakingConfig::default()
+        }
+    } else {
+        StakingConfig::default()
+    };
+
+    let mut validators = BTreeMap::new();
+    if let Some(table) = open_table_opt(read_txn, STAKING_VALIDATORS)? {
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            let addr = Address::try_from_slice(k.value(), false).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid address key in staking_validators table: {e}"
+                ))
+            })?;
+            let validator = decode_validator_stake_canonical(v.value())?;
+            if validator.address != addr {
+                return Err(StorageError::CorruptedIndex(format!(
+                    "staking_validators key mismatch: key {addr}, record {}",
+                    validator.address
+                )));
+            }
+            validators.insert(addr, validator);
+        }
+    }
+
+    let mut unbondings = Vec::new();
+    if let Some(table) = open_table_opt(read_txn, STAKING_UNBONDINGS)? {
+        for entry in table.iter()? {
+            let (_idx, v) = entry?;
+            let unbonding = decode_unbonding_entry_canonical(v.value())?;
+            unbondings.push(unbonding);
+        }
+    }
+
+    let mut processed_evidence = BTreeSet::new();
+    if let Some(table) = open_table_opt(read_txn, STAKING_EVIDENCE)? {
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            let evidence_hash = Hash384::try_from_slice(k.value()).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid evidence hash key in staking_evidence table: {e}"
+                ))
+            })?;
+            if v.value() != 1u8 {
+                return Err(StorageError::CorruptedIndex(format!(
+                    "invalid marker byte {} in staking_evidence for {evidence_hash}",
+                    v.value()
+                )));
+            }
+            processed_evidence.insert(evidence_hash);
+        }
+    }
+
+    Ok(StakingState {
+        config,
+        validators,
+        unbondings,
+        processed_evidence,
+    })
+}
+
 fn read_world_state_from_txn(
     read_txn: &ReadTransaction,
     meta: &ChainMetadata,
@@ -105,12 +210,254 @@ fn read_world_state_from_txn(
             }
         }
     }
+
+    let mut vesting_schedules = BTreeMap::new();
+    if let Some(table) = open_table_opt(read_txn, VESTING_SCHEDULES)? {
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            let addr = Address::try_from_slice(k.value(), false).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid beneficiary key in vesting_schedules table: {e}"
+                ))
+            })?;
+            let schedule = VestingSchedule::decode_canonical(v.value())?;
+            if schedule.beneficiary != addr {
+                return Err(StorageError::CorruptedIndex(format!(
+                    "vesting_schedules key mismatch: key {addr}, record {}",
+                    schedule.beneficiary
+                )));
+            }
+            vesting_schedules.insert(addr, schedule);
+        }
+    }
+
+    let mut hybrid_vaults = BTreeMap::new();
+    if let Some(table) = open_table_opt(read_txn, HYBRID_VAULTS)? {
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            let vault_id = Hash384::try_from_slice(k.value()).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid vault_id key in hybrid_vaults table: {e}"
+                ))
+            })?;
+            let vault = HybridVault::decode_canonical(v.value())?;
+            if vault.vault_id != vault_id {
+                return Err(StorageError::CorruptedIndex(format!(
+                    "hybrid_vaults key mismatch: key {vault_id}, record {}",
+                    vault.vault_id
+                )));
+            }
+            hybrid_vaults.insert(vault_id, vault);
+        }
+    }
+
+    let staking = read_staking_state_from_txn(read_txn)?;
+
     Ok(WorldState {
         accounts,
         genesis_supply: meta.genesis_supply,
         total_burned: meta.total_burned,
-        ..WorldState::default()
+        vesting_schedules,
+        hybrid_vaults,
+        staking,
     })
+}
+
+/// Atomically synchronizes all world state tables (`ACCOUNTS`, `VESTING_SCHEDULES`,
+/// `HYBRID_VAULTS`, `STAKING_VALIDATORS`, `STAKING_UNBONDINGS`, `STAKING_EVIDENCE`, and
+/// `CHAIN_META["staking_config"]`) within the caller's open `WriteTransaction`.
+fn write_world_state_to_txn(
+    write_txn: &WriteTransaction,
+    meta_table: &mut Table<'_, &str, &[u8]>,
+    state: &WorldState,
+    is_genesis: bool,
+) -> Result<(), StorageError> {
+    // 1. Persist canonical StakingConfig into CHAIN_META.
+    let staking_cfg_bytes = encode_staking_config_canonical(&state.staking.config)?;
+    meta_table.insert(STAKING_CONFIG_KEY, staking_cfg_bytes.as_slice())?;
+
+    // 2. Synchronize ACCOUNTS so removed or emptied accounts never linger on disk.
+    let mut accounts_table = write_txn.open_table(ACCOUNTS)?;
+    let stale_account_keys: Vec<[u8; ADDRESS_RAW_LEN]> = {
+        let mut stale = Vec::new();
+        for entry in accounts_table.iter()? {
+            let (k, _) = entry?;
+            let addr = Address::try_from_slice(k.value(), false).map_err(|e| {
+                StorageError::CorruptedIndex(format!("invalid address key in accounts table: {e}"))
+            })?;
+            let keep = state
+                .accounts
+                .get(&addr)
+                .is_some_and(|acct| !acct.is_empty());
+            if !keep {
+                stale.push(*addr.as_bytes());
+            }
+        }
+        stale
+    };
+    for key in &stale_account_keys {
+        accounts_table.remove(key.as_slice())?;
+    }
+    for (addr, acct) in &state.accounts {
+        if acct.is_empty() {
+            accounts_table.remove(addr.as_bytes().as_slice())?;
+        } else {
+            if addr.is_zero() {
+                if is_genesis {
+                    return Err(CoreError::InvalidGenesis(
+                        "genesis state cannot contain zero address account".into(),
+                    )
+                    .into());
+                }
+                return Err(StorageError::CorruptedIndex(
+                    "cannot persist zero address in accounts table".into(),
+                ));
+            }
+            let encoded_acct = acct.encode_canonical()?;
+            accounts_table.insert(addr.as_bytes().as_slice(), encoded_acct.as_slice())?;
+        }
+    }
+
+    // 3. Synchronize VESTING_SCHEDULES.
+    let mut vesting_table = write_txn.open_table(VESTING_SCHEDULES)?;
+    let stale_vesting_keys: Vec<[u8; ADDRESS_RAW_LEN]> = {
+        let mut stale = Vec::new();
+        for entry in vesting_table.iter()? {
+            let (k, _) = entry?;
+            let addr = Address::try_from_slice(k.value(), false).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid beneficiary key in vesting_schedules table: {e}"
+                ))
+            })?;
+            if !state.vesting_schedules.contains_key(&addr) {
+                stale.push(*addr.as_bytes());
+            }
+        }
+        stale
+    };
+    for key in &stale_vesting_keys {
+        vesting_table.remove(key.as_slice())?;
+    }
+    for (addr, schedule) in &state.vesting_schedules {
+        if schedule.beneficiary != *addr {
+            return Err(StorageError::CorruptedIndex(format!(
+                "vesting schedule key mismatch: map key {addr}, beneficiary {}",
+                schedule.beneficiary
+            )));
+        }
+        let encoded = schedule.encode_canonical()?;
+        vesting_table.insert(addr.as_bytes().as_slice(), encoded.as_slice())?;
+    }
+
+    // 4. Synchronize HYBRID_VAULTS.
+    let mut vaults_table = write_txn.open_table(HYBRID_VAULTS)?;
+    let stale_vault_keys: Vec<[u8; 48]> = {
+        let mut stale = Vec::new();
+        for entry in vaults_table.iter()? {
+            let (k, _) = entry?;
+            let id = Hash384::try_from_slice(k.value()).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid vault_id key in hybrid_vaults table: {e}"
+                ))
+            })?;
+            if !state.hybrid_vaults.contains_key(&id) {
+                stale.push(*id.as_bytes());
+            }
+        }
+        stale
+    };
+    for key in &stale_vault_keys {
+        vaults_table.remove(key.as_slice())?;
+    }
+    for (vault_id, vault) in &state.hybrid_vaults {
+        if vault.vault_id != *vault_id {
+            return Err(StorageError::CorruptedIndex(format!(
+                "hybrid vault key mismatch: map key {vault_id}, vault_id {}",
+                vault.vault_id
+            )));
+        }
+        let encoded = vault.encode_canonical()?;
+        vaults_table.insert(vault_id.as_bytes().as_slice(), encoded.as_slice())?;
+    }
+
+    // 5. Synchronize STAKING_VALIDATORS.
+    let mut validators_table = write_txn.open_table(STAKING_VALIDATORS)?;
+    let stale_validator_keys: Vec<[u8; ADDRESS_RAW_LEN]> = {
+        let mut stale = Vec::new();
+        for entry in validators_table.iter()? {
+            let (k, _) = entry?;
+            let addr = Address::try_from_slice(k.value(), false).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid address key in staking_validators table: {e}"
+                ))
+            })?;
+            if !state.staking.validators.contains_key(&addr) {
+                stale.push(*addr.as_bytes());
+            }
+        }
+        stale
+    };
+    for key in &stale_validator_keys {
+        validators_table.remove(key.as_slice())?;
+    }
+    for (addr, validator) in &state.staking.validators {
+        if validator.address != *addr {
+            return Err(StorageError::CorruptedIndex(format!(
+                "staking validator key mismatch: map key {addr}, validator {}",
+                validator.address
+            )));
+        }
+        let encoded = encode_validator_stake_canonical(validator)?;
+        validators_table.insert(addr.as_bytes().as_slice(), encoded.as_slice())?;
+    }
+
+    // 6. Synchronize STAKING_UNBONDINGS (dense 0..len u64 indices preserving Vec order).
+    let mut unbondings_table = write_txn.open_table(STAKING_UNBONDINGS)?;
+    let new_len = state.staking.unbondings.len() as u64;
+    let stale_unbonding_indices: Vec<u64> = {
+        let mut stale = Vec::new();
+        for entry in unbondings_table.iter()? {
+            let (k, _) = entry?;
+            let idx = k.value();
+            if idx >= new_len {
+                stale.push(idx);
+            }
+        }
+        stale
+    };
+    for idx in stale_unbonding_indices {
+        unbondings_table.remove(idx)?;
+    }
+    for (idx, entry) in state.staking.unbondings.iter().enumerate() {
+        let encoded = encode_unbonding_entry_canonical(entry)?;
+        unbondings_table.insert(idx as u64, encoded.as_slice())?;
+    }
+
+    // 7. Synchronize STAKING_EVIDENCE.
+    let mut evidence_table = write_txn.open_table(STAKING_EVIDENCE)?;
+    let stale_evidence_keys: Vec<[u8; 48]> = {
+        let mut stale = Vec::new();
+        for entry in evidence_table.iter()? {
+            let (k, _) = entry?;
+            let hash = Hash384::try_from_slice(k.value()).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid hash key in staking_evidence table: {e}"
+                ))
+            })?;
+            if !state.staking.processed_evidence.contains(&hash) {
+                stale.push(*hash.as_bytes());
+            }
+        }
+        stale
+    };
+    for key in &stale_evidence_keys {
+        evidence_table.remove(key.as_slice())?;
+    }
+    for evidence_hash in &state.staking.processed_evidence {
+        evidence_table.insert(evidence_hash.as_bytes().as_slice(), 1u8)?;
+    }
+
+    Ok(())
 }
 
 /// Embedded ACID ledger store backed by `redb` 5.0.1.
@@ -349,6 +696,7 @@ impl LedgerStore for RedbLedgerStore {
             .into());
         }
         genesis_block.header.verify_proposer_signature()?;
+        genesis_state.staking.config.validate()?;
 
         let computed_state_root = genesis_state.state_root();
         if computed_state_root != genesis_block.header.state_root {
@@ -386,25 +734,13 @@ impl LedgerStore for RedbLedgerStore {
             let mut hash_index_table = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
             let _tx_index_table = write_txn.open_table(TX_INDEX)?;
             let _account_tx_table = write_txn.open_table(ACCOUNT_TX_HISTORY)?;
-            let mut accounts_table = write_txn.open_table(ACCOUNTS)?;
+            let _block_qcs_table = write_txn.open_table(BLOCK_QCS)?;
 
             meta_table.insert(META_KEY, meta_bytes.as_slice())?;
             blocks_table.insert(0u64, block_bytes.as_slice())?;
             hash_index_table.insert(genesis_hash.as_bytes().as_slice(), 0u64)?;
 
-            for (addr, acct) in &genesis_state.accounts {
-                if acct.is_empty() {
-                    continue;
-                }
-                if addr.is_zero() {
-                    return Err(CoreError::InvalidGenesis(
-                        "genesis state cannot contain zero address account".into(),
-                    )
-                    .into());
-                }
-                let encoded_acct = acct.encode_canonical()?;
-                accounts_table.insert(addr.as_bytes().as_slice(), encoded_acct.as_slice())?;
-            }
+            write_world_state_to_txn(&write_txn, &mut meta_table, genesis_state, true)?;
         }
         write_txn.commit()?;
         Ok(())
@@ -418,6 +754,7 @@ impl LedgerStore for RedbLedgerStore {
             }
             .into());
         }
+        new_state.staking.config.validate()?;
         let computed_state_root = new_state.state_root();
         if computed_state_root != block.header.state_root {
             return Err(StorageError::CorruptedStateRoot {
@@ -514,7 +851,6 @@ impl LedgerStore for RedbLedgerStore {
             let mut hash_index_table = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
             let mut tx_index_table = write_txn.open_table(TX_INDEX)?;
             let mut account_tx_table = write_txn.open_table(ACCOUNT_TX_HISTORY)?;
-            let mut accounts_table = write_txn.open_table(ACCOUNTS)?;
 
             blocks_table.insert(block.header.height, block_bytes.as_slice())?;
             hash_index_table.insert(block_hash.as_bytes().as_slice(), block.header.height)?;
@@ -537,43 +873,8 @@ impl LedgerStore for RedbLedgerStore {
                 }
             }
 
-            // Synchronize ACCOUNTS so removed or emptied accounts never linger on disk.
-            let stale_keys: Vec<[u8; ADDRESS_RAW_LEN]> = {
-                let mut stale = Vec::new();
-                for entry in accounts_table.iter()? {
-                    let (k, _) = entry?;
-                    let addr = Address::try_from_slice(k.value(), false).map_err(|e| {
-                        StorageError::CorruptedIndex(format!(
-                            "invalid address key in accounts table: {e}"
-                        ))
-                    })?;
-                    let keep = new_state
-                        .accounts
-                        .get(&addr)
-                        .is_some_and(|acct| !acct.is_empty());
-                    if !keep {
-                        stale.push(*addr.as_bytes());
-                    }
-                }
-                stale
-            };
-            for key in &stale_keys {
-                accounts_table.remove(key.as_slice())?;
-            }
-
-            for (addr, acct) in &new_state.accounts {
-                if acct.is_empty() {
-                    accounts_table.remove(addr.as_bytes().as_slice())?;
-                } else {
-                    if addr.is_zero() {
-                        return Err(StorageError::CorruptedIndex(
-                            "cannot persist zero address in accounts table".into(),
-                        ));
-                    }
-                    let encoded_acct = acct.encode_canonical()?;
-                    accounts_table.insert(addr.as_bytes().as_slice(), encoded_acct.as_slice())?;
-                }
-            }
+            // Atomically synchronize all extended world state tables + staking config.
+            write_world_state_to_txn(&write_txn, &mut meta_table, new_state, false)?;
 
             let updated_meta = ChainMetadata {
                 chain_id: meta.chain_id,
@@ -598,53 +899,116 @@ impl LedgerStore for RedbLedgerStore {
         let read_txn = self.db.begin_read()?;
         let meta = read_meta_from_txn(&read_txn)?;
 
-        // 1. Verify genesis block at height 0.
-        let genesis_block = read_block_by_height_from_txn(&read_txn, 0)?.ok_or_else(|| {
-            if meta.tip_height == 0 {
-                StorageError::MissingTipBlock { height: 0 }
-            } else {
-                StorageError::CorruptedIndex("missing genesis block at height 0".into())
+        // Check whether this store was bootstrapped via a fast-sync state snapshot at height > 0.
+        let snapshot_height: Option<u64> = {
+            let meta_table =
+                open_table_opt(&read_txn, CHAIN_META)?.ok_or(StorageError::NotInitialized)?;
+            match meta_table.get_owned(SNAPSHOT_HEIGHT_KEY)? {
+                Some(guard) => {
+                    let bytes: [u8; 8] = guard.value().try_into().map_err(|_| {
+                        StorageError::CorruptedIndex(format!(
+                            "invalid snapshot_height byte length: {}",
+                            guard.value().len()
+                        ))
+                    })?;
+                    Some(u64::from_le_bytes(bytes))
+                }
+                None => None,
             }
-        })?;
-        if genesis_block.header.height != 0 || genesis_block.header.chain_id != meta.chain_id {
-            return Err(StorageError::CorruptedIndex(format!(
-                "genesis block header metadata mismatch: height={}, chain_id=0x{:016x}",
-                genesis_block.header.height, genesis_block.header.chain_id
-            )));
-        }
-        genesis_block.header.verify_proposer_signature()?;
-        let actual_genesis_hash = genesis_block.hash()?;
-        if actual_genesis_hash != meta.genesis_hash {
-            return Err(StorageError::GenesisMismatch {
-                expected: meta.genesis_hash,
-                actual: actual_genesis_hash,
-            });
-        }
-        if let Some(expected) = expected_genesis_hash
-            && actual_genesis_hash != expected
-        {
-            return Err(StorageError::GenesisMismatch {
-                expected,
-                actual: actual_genesis_hash,
-            });
-        }
+        };
 
-        // Verify genesis hash index consistency.
         let hash_index_table = open_table_opt(&read_txn, BLOCK_HASH_TO_HEIGHT)?.ok_or_else(|| {
             StorageError::CorruptedIndex("missing block_hash_to_height table".into())
         })?;
-        match hash_index_table.get_owned(actual_genesis_hash.as_bytes().as_slice())? {
-            Some(guard) if guard.value() == 0 => {}
-            _ => {
+
+        // 1. Verify genesis block at height 0 (or fast-sync snapshot anchor if block 0 was pruned).
+        let genesis_block_for_tip_zero =
+            if let Some(genesis_block) = read_block_by_height_from_txn(&read_txn, 0)? {
+                if genesis_block.header.height != 0 || genesis_block.header.chain_id != meta.chain_id
+                {
+                    return Err(StorageError::CorruptedIndex(format!(
+                        "genesis block header metadata mismatch: height={}, chain_id=0x{:016x}",
+                        genesis_block.header.height, genesis_block.header.chain_id
+                    )));
+                }
+                genesis_block.header.verify_proposer_signature()?;
+                let actual_genesis_hash = genesis_block.hash()?;
+                if actual_genesis_hash != meta.genesis_hash {
+                    return Err(StorageError::GenesisMismatch {
+                        expected: meta.genesis_hash,
+                        actual: actual_genesis_hash,
+                    });
+                }
+                if let Some(expected) = expected_genesis_hash
+                    && actual_genesis_hash != expected
+                {
+                    return Err(StorageError::GenesisMismatch {
+                        expected,
+                        actual: actual_genesis_hash,
+                    });
+                }
+                match hash_index_table.get_owned(actual_genesis_hash.as_bytes().as_slice())? {
+                    Some(guard) if guard.value() == 0 => {}
+                    _ => {
+                        return Err(StorageError::CorruptedIndex(
+                            "genesis block missing or mismatched in block_hash_to_height index"
+                                .into(),
+                        ));
+                    }
+                }
+                Some(genesis_block)
+            } else if let Some(anchor_height) = snapshot_height {
+                if anchor_height == 0 || meta.tip_height < anchor_height {
+                    return Err(StorageError::CorruptedIndex(format!(
+                        "invalid snapshot anchor height {anchor_height} for tip height {}",
+                        meta.tip_height
+                    )));
+                }
+                if let Some(expected) = expected_genesis_hash
+                    && meta.genesis_hash != expected
+                {
+                    return Err(StorageError::GenesisMismatch {
+                        expected,
+                        actual: meta.genesis_hash,
+                    });
+                }
+                if anchor_height < meta.tip_height {
+                    let anchor_block = read_block_by_height_from_txn(&read_txn, anchor_height)?
+                        .ok_or_else(|| {
+                            StorageError::CorruptedIndex(format!(
+                                "missing snapshot anchor block at height {anchor_height}"
+                            ))
+                        })?;
+                    if anchor_block.header.height != anchor_height
+                        || anchor_block.header.chain_id != meta.chain_id
+                    {
+                        return Err(StorageError::CorruptedIndex(format!(
+                            "snapshot anchor header metadata mismatch at height {anchor_height}"
+                        )));
+                    }
+                    anchor_block.header.verify_proposer_signature()?;
+                    let anchor_hash = anchor_block.hash()?;
+                    match hash_index_table.get_owned(anchor_hash.as_bytes().as_slice())? {
+                        Some(guard) if guard.value() == anchor_height => {}
+                        _ => {
+                            return Err(StorageError::CorruptedIndex(format!(
+                                "snapshot anchor block missing or mismatched in block_hash_to_height index at height {anchor_height}"
+                            )));
+                        }
+                    }
+                }
+                None
+            } else if meta.tip_height == 0 {
+                return Err(StorageError::MissingTipBlock { height: 0 });
+            } else {
                 return Err(StorageError::CorruptedIndex(
-                    "genesis block missing or mismatched in block_hash_to_height index".into(),
+                    "missing genesis block at height 0".into(),
                 ));
-            }
-        }
+            };
 
         // 2. Verify tip block at meta.tip_height.
         let tip_block = if meta.tip_height == 0 {
-            genesis_block
+            genesis_block_for_tip_zero.ok_or(StorageError::MissingTipBlock { height: 0 })?
         } else {
             read_block_by_height_from_txn(&read_txn, meta.tip_height)?.ok_or(
                 StorageError::MissingTipBlock {
@@ -677,7 +1041,8 @@ impl LedgerStore for RedbLedgerStore {
             }
         }
 
-        // 3. Reconstruct full WorldState from ACCOUNTS, verify state root and supply conservation.
+        // 3. Reconstruct full WorldState (accounts, vesting, hybrid vaults, staking),
+        //    and verify state root and global supply conservation invariant.
         let world_state = read_world_state_from_txn(&read_txn, &meta)?;
         let computed_state_root = world_state.state_root();
         if computed_state_root != tip_block.header.state_root {
@@ -692,5 +1057,274 @@ impl LedgerStore for RedbLedgerStore {
             .map_err(StorageError::SupplyInvariantFailed)?;
 
         Ok(meta)
+    }
+
+    fn put_block_qc(&self, height: u64, qc_bytes: &[u8]) -> Result<(), StorageError> {
+        validate_qc_bytes(qc_bytes)?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut qcs_table = write_txn.open_table(BLOCK_QCS)?;
+            qcs_table.insert(height, qc_bytes)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    fn get_block_qc(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let Some(table) = open_table_opt(&read_txn, BLOCK_QCS)? else {
+            return Ok(None);
+        };
+        let Some(guard) = table.get_owned(height)? else {
+            return Ok(None);
+        };
+        Ok(Some(guard.value().to_vec()))
+    }
+
+    fn list_hybrid_vaults(&self) -> Result<Vec<HybridVault>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let Some(table) = open_table_opt(&read_txn, HYBRID_VAULTS)? else {
+            return Ok(Vec::new());
+        };
+        let mut vaults = Vec::new();
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            let vault_id = Hash384::try_from_slice(k.value()).map_err(|e| {
+                StorageError::CorruptedIndex(format!(
+                    "invalid vault_id key in hybrid_vaults table: {e}"
+                ))
+            })?;
+            let vault = HybridVault::decode_canonical(v.value())?;
+            if vault.vault_id != vault_id {
+                return Err(StorageError::CorruptedIndex(format!(
+                    "hybrid_vaults key mismatch: key {vault_id}, record {}",
+                    vault.vault_id
+                )));
+            }
+            vaults.push(vault);
+        }
+        Ok(vaults)
+    }
+
+    fn get_hybrid_vault(&self, vault_id: &Hash384) -> Result<Option<HybridVault>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let Some(table) = open_table_opt(&read_txn, HYBRID_VAULTS)? else {
+            return Ok(None);
+        };
+        let Some(guard) = table.get_owned(vault_id.as_bytes().as_slice())? else {
+            return Ok(None);
+        };
+        let vault = HybridVault::decode_canonical(guard.value())?;
+        if vault.vault_id != *vault_id {
+            return Err(StorageError::CorruptedIndex(format!(
+                "hybrid_vaults key mismatch: key {vault_id}, record {}",
+                vault.vault_id
+            )));
+        }
+        Ok(Some(vault))
+    }
+
+    fn get_vesting_schedule(
+        &self,
+        beneficiary: &Address,
+    ) -> Result<Option<VestingSchedule>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let Some(table) = open_table_opt(&read_txn, VESTING_SCHEDULES)? else {
+            return Ok(None);
+        };
+        let Some(guard) = table.get_owned(beneficiary.as_bytes().as_slice())? else {
+            return Ok(None);
+        };
+        let schedule = VestingSchedule::decode_canonical(guard.value())?;
+        if schedule.beneficiary != *beneficiary {
+            return Err(StorageError::CorruptedIndex(format!(
+                "vesting_schedules key mismatch: key {beneficiary}, record {}",
+                schedule.beneficiary
+            )));
+        }
+        Ok(Some(schedule))
+    }
+
+    fn load_staking_state(&self) -> Result<StakingState, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        read_staking_state_from_txn(&read_txn)
+    }
+
+    fn commit_state_snapshot(
+        &self,
+        tip_block: &Block,
+        state: &WorldState,
+        meta: &ChainMetadata,
+        tip_qc_bytes: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        // 1. Validate snapshot block, metadata, state root, supply invariant, and optional QC
+        //    before acquiring the redb write lock.
+        if tip_block.header.chain_id != meta.chain_id {
+            return Err(CoreError::ChainIdMismatch {
+                expected: meta.chain_id,
+                actual: tip_block.header.chain_id,
+            }
+            .into());
+        }
+        if tip_block.header.height != meta.tip_height {
+            return Err(CoreError::InvalidBlockHeight {
+                expected: meta.tip_height,
+                actual: tip_block.header.height,
+            }
+            .into());
+        }
+        if tip_block.header.tx_count as usize != tip_block.transactions.len() {
+            return Err(CoreError::TxCountMismatch {
+                header: tip_block.header.tx_count,
+                actual: tip_block.transactions.len(),
+            }
+            .into());
+        }
+        if tip_block.header.height == 0 {
+            if !tip_block.header.prev_hash.is_zero() {
+                return Err(CoreError::InvalidGenesis(
+                    "genesis snapshot block must have zero prev_hash".into(),
+                )
+                .into());
+            }
+            if !tip_block.transactions.is_empty() || tip_block.header.tx_count != 0 {
+                return Err(CoreError::InvalidGenesis(
+                    "genesis snapshot block must contain zero transactions".into(),
+                )
+                .into());
+            }
+        }
+        tip_block.header.verify_proposer_signature()?;
+
+        let computed_tx_root = compute_tx_merkle_root(&tip_block.transactions)?;
+        if computed_tx_root != tip_block.header.tx_merkle_root {
+            return Err(CoreError::TxMerkleRootMismatch {
+                header: tip_block.header.tx_merkle_root,
+                computed: computed_tx_root,
+            }
+            .into());
+        }
+
+        let actual_tip_hash = tip_block.hash()?;
+        if actual_tip_hash != meta.tip_hash {
+            return Err(StorageError::InvalidSnapshot(format!(
+                "tip block hash mismatch at height {}: meta {}, actual {actual_tip_hash}",
+                meta.tip_height, meta.tip_hash
+            )));
+        }
+        if meta.tip_height == 0 && actual_tip_hash != meta.genesis_hash {
+            return Err(StorageError::GenesisMismatch {
+                expected: meta.genesis_hash,
+                actual: actual_tip_hash,
+            });
+        }
+
+        if state.genesis_supply != meta.genesis_supply {
+            return Err(StorageError::SupplyInvariantFailed(
+                CoreError::SupplyInvariantViolated {
+                    expected: meta.genesis_supply as u128,
+                    actual: state.genesis_supply as u128,
+                },
+            ));
+        }
+        if state.total_burned != meta.total_burned {
+            return Err(StorageError::SupplyInvariantFailed(
+                CoreError::SupplyInvariantViolated {
+                    expected: meta.total_burned as u128,
+                    actual: state.total_burned as u128,
+                },
+            ));
+        }
+        state.staking.config.validate()?;
+
+        let computed_state_root = state.state_root();
+        if computed_state_root != tip_block.header.state_root {
+            return Err(StorageError::CorruptedStateRoot {
+                height: meta.tip_height,
+                expected: tip_block.header.state_root,
+                actual: computed_state_root,
+            });
+        }
+        state
+            .verify_supply_invariant()
+            .map_err(StorageError::SupplyInvariantFailed)?;
+
+        if let Some(qc_bytes) = tip_qc_bytes {
+            validate_qc_bytes(qc_bytes)?;
+        }
+
+        let block_bytes = tip_block.encode_canonical()?;
+        let meta_bytes = meta.encode_canonical()?;
+
+        let mut seen_tx_ids = HashSet::with_capacity(tip_block.transactions.len());
+        let mut tx_records: Vec<(u32, Hash384, Address, Address, Vec<u8>)> =
+            Vec::with_capacity(tip_block.transactions.len());
+        for (idx, tx) in tip_block.transactions.iter().enumerate() {
+            let tx_index = u32::try_from(idx)
+                .map_err(|_| CoreError::Encoding("tx index exceeds u32".into()))?;
+            let tx_id = tx.tx_id()?;
+            if !seen_tx_ids.insert(tx_id) {
+                return Err(CoreError::DuplicateTransaction(tx_id).into());
+            }
+            let loc = TxLocation {
+                block_height: tip_block.header.height,
+                tx_index,
+                block_hash: actual_tip_hash,
+            };
+            let loc_bytes = loc.encode_canonical()?;
+            tx_records.push((
+                tx_index,
+                tx_id,
+                tx.unsigned.sender,
+                tx.unsigned.recipient,
+                loc_bytes,
+            ));
+        }
+
+        // 2. Atomically initialize all ledger tables from the verified snapshot.
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta_table = write_txn.open_table(CHAIN_META)?;
+            if meta_table.get(META_KEY)?.is_some() {
+                return Err(StorageError::AlreadyInitialized);
+            }
+
+            let mut blocks_table = write_txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut hash_index_table = write_txn.open_table(BLOCK_HASH_TO_HEIGHT)?;
+            let mut tx_index_table = write_txn.open_table(TX_INDEX)?;
+            let mut account_tx_table = write_txn.open_table(ACCOUNT_TX_HISTORY)?;
+            let mut block_qcs_table = write_txn.open_table(BLOCK_QCS)?;
+
+            meta_table.insert(META_KEY, meta_bytes.as_slice())?;
+            if meta.tip_height > 0 {
+                let snap_height_bytes = meta.tip_height.to_le_bytes();
+                meta_table.insert(SNAPSHOT_HEIGHT_KEY, snap_height_bytes.as_slice())?;
+            }
+
+            blocks_table.insert(meta.tip_height, block_bytes.as_slice())?;
+            hash_index_table.insert(actual_tip_hash.as_bytes().as_slice(), meta.tip_height)?;
+
+            for (tx_index, tx_id, sender, recipient, loc_bytes) in &tx_records {
+                tx_index_table.insert(tx_id.as_bytes().as_slice(), loc_bytes.as_slice())?;
+
+                let sender_key = encode_account_tx_key(sender, tip_block.header.height, *tx_index);
+                account_tx_table.insert(sender_key.as_slice(), tx_id.as_bytes().as_slice())?;
+
+                if recipient != sender {
+                    let recipient_key =
+                        encode_account_tx_key(recipient, tip_block.header.height, *tx_index);
+                    account_tx_table
+                        .insert(recipient_key.as_slice(), tx_id.as_bytes().as_slice())?;
+                }
+            }
+
+            write_world_state_to_txn(&write_txn, &mut meta_table, state, meta.tip_height == 0)?;
+
+            if let Some(qc_bytes) = tip_qc_bytes {
+                block_qcs_table.insert(meta.tip_height, qc_bytes)?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
     }
 }

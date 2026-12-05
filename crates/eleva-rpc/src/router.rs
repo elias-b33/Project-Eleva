@@ -1,7 +1,7 @@
 use crate::dto::{
     AccountDto, BlockDetailDto, BlockSummaryDto, FaucetRequest, FaucetResponse, HealthDto,
-    JsonRpcRequest, JsonRpcResponse, MempoolDto, NetworkStatusDto, SubmitTxRequest,
-    SubmitTxResponse, TransactionDto,
+    HybridVaultDto, JsonRpcRequest, JsonRpcResponse, MempoolDto, NetworkStatusDto,
+    StakingOverviewDto, SubmitTxRequest, SubmitTxResponse, TransactionDto, VestingDto,
 };
 use crate::error::{JSONRPC_INVALID_REQUEST, JSONRPC_PARSE_ERROR, RpcError};
 use crate::service::RpcService;
@@ -52,6 +52,10 @@ pub fn build_router(service: RpcService) -> Router {
         .route("/api/v1/txs/recent", get(get_recent_txs))
         .route("/api/v1/txs/{txid}", get(get_tx_by_id))
         .route("/api/v1/address/{address}", get(get_account))
+        .route("/api/v1/vesting/{address}", get(get_vesting))
+        .route("/api/v1/vaults", get(get_vaults))
+        .route("/api/v1/vaults/{id}", get(get_vault_by_id))
+        .route("/api/v1/staking", get(get_staking))
         .route("/api/v1/mempool", get(get_mempool))
         .route("/api/v1/tx/submit", post(post_submit_tx))
         .route("/api/v1/faucet", post(post_faucet))
@@ -186,6 +190,36 @@ async fn post_dev_seal(
     Ok(Json(res))
 }
 
+async fn get_vesting(
+    State(service): State<RpcService>,
+    Path(address): Path<String>,
+) -> Result<Json<VestingDto>, RpcError> {
+    let dto = run_blocking(move || service.vesting_by_address(&address)).await?;
+    Ok(Json(dto))
+}
+
+async fn get_vaults(
+    State(service): State<RpcService>,
+) -> Result<Json<Vec<HybridVaultDto>>, RpcError> {
+    let dto = run_blocking(move || service.list_vaults()).await?;
+    Ok(Json(dto))
+}
+
+async fn get_vault_by_id(
+    State(service): State<RpcService>,
+    Path(id): Path<String>,
+) -> Result<Json<HybridVaultDto>, RpcError> {
+    let dto = run_blocking(move || service.vault_by_id(&id)).await?;
+    Ok(Json(dto))
+}
+
+async fn get_staking(
+    State(service): State<RpcService>,
+) -> Result<Json<StakingOverviewDto>, RpcError> {
+    let dto = run_blocking(move || service.staking_overview()).await?;
+    Ok(Json(dto))
+}
+
 async fn post_jsonrpc(State(service): State<RpcService>, body: Bytes) -> Json<JsonRpcResponse> {
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -233,6 +267,16 @@ fn dispatch_jsonrpc(service: &RpcService, method: &str, params: &Value) -> Resul
             let addr = extract_string_param(params, &["address"])?;
             to_json(service.account_by_address(&addr)?)
         }
+        "eleva_getVesting" => {
+            let addr = extract_string_param(params, &["address"])?;
+            to_json(service.vesting_by_address(&addr)?)
+        }
+        "eleva_getVaults" => to_json(service.list_vaults()?),
+        "eleva_getVault" => {
+            let id = extract_string_param(params, &["vault_id", "id"])?;
+            to_json(service.vault_by_id(&id)?)
+        }
+        "eleva_getStaking" => to_json(service.staking_overview()?),
         "eleva_getMempool" => {
             let limit = extract_optional_usize_param(params, "limit")?.unwrap_or(DEFAULT_MEMPOOL_LIMIT);
             to_json(service.mempool_view(limit)?)

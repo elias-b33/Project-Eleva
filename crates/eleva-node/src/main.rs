@@ -16,7 +16,7 @@ use eleva_node::{
     ElevaNode, GENESIS_FILENAME, LEDGER_DB_FILENAME, NodeConfig, current_unix_ms,
 };
 use eleva_rpc::{FaucetConfig, RpcConfig, RpcService, serve_with_shutdown};
-use eleva_storage::{LedgerStore, RedbLedgerStore};
+use eleva_storage::{LedgerStore, RedbLedgerStore, StateSnapshot};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -123,6 +123,23 @@ enum Command {
         faucet_drip_elv: String,
         #[arg(long, default_value_t = 60)]
         faucet_cooldown_secs: u64,
+        /// Optional epoch length (in blocks) for dynamic on-chain PoS validator set rotation.
+        #[arg(long)]
+        epoch_length: Option<u64>,
+    },
+    /// Export a verifiable SHA-384 fast-sync state snapshot from a persistent node directory.
+    SnapshotExport {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify and restore a fast-sync state snapshot into a fresh persistent node directory.
+    SnapshotRestore {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        snapshot: PathBuf,
     },
 }
 
@@ -377,6 +394,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             block_time_ms,
             faucet_drip_elv,
             faucet_cooldown_secs,
+            epoch_length,
         } => {
             init_tracing();
             run_testnet_validator(
@@ -389,8 +407,34 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 block_time_ms,
                 faucet_drip_elv,
                 faucet_cooldown_secs,
+                epoch_length,
             )
             .await
+        }
+        Command::SnapshotExport { data_dir, out } => {
+            let db_path = data_dir.join(LEDGER_DB_FILENAME);
+            let store = RedbLedgerStore::open_existing(&db_path)?;
+            let _meta = store.verify_integrity(None)?;
+            let snapshot = StateSnapshot::export(&store)?;
+            snapshot.save_to_file(&out)?;
+            println!("Exported verified Project Eleva state snapshot to {}", out.display());
+            println!("  height          : {}", snapshot.meta.tip_height);
+            println!("  state_root      : {}", snapshot.state_root);
+            println!("  snapshot_digest : {}", snapshot.snapshot_digest);
+            Ok(())
+        }
+        Command::SnapshotRestore { data_dir, snapshot } => {
+            std::fs::create_dir_all(&data_dir)?;
+            let db_path = data_dir.join(LEDGER_DB_FILENAME);
+            let loaded = StateSnapshot::load_from_file(&snapshot)?;
+            loaded.verify()?;
+            let store = RedbLedgerStore::open_or_create(&db_path)?;
+            let meta = loaded.restore_into(&store)?;
+            println!("Restored verified state snapshot into {}", db_path.display());
+            println!("  height          : {}", meta.tip_height);
+            println!("  tip_hash        : {}", meta.tip_hash);
+            println!("  state_root      : {}", loaded.state_root);
+            Ok(())
         }
     }
 }
@@ -416,6 +460,7 @@ async fn run_testnet_validator(
     block_time_ms: u64,
     faucet_drip_elv: String,
     faucet_cooldown_secs: u64,
+    epoch_length: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if validator_count < 4 {
         return Err("Tendermint BFT testnet requires --validator-count >= 4 (n = 3f + 1)".into());
@@ -476,6 +521,7 @@ async fn run_testnet_validator(
         local_kp,
         &wal_path,
     )?;
+    engine.set_epoch_length(epoch_length);
 
     let mut mp_cfg = MempoolConfig::new(Network::Testnet.chain_id());
     mp_cfg.min_tx_fee = DEFAULT_MIN_TX_FEE;
@@ -551,14 +597,43 @@ async fn run_testnet_validator(
                         P2pEvent::PeerDisconnected(peer) => {
                             info!(%peer, active_peers = bft_p2p.connected_peers_count(), "peer disconnected");
                         }
-                        P2pEvent::GossipTransaction { tx, .. } => {
-                            if let Ok(sender_acct) = bft_store.get_account(&tx.unsigned.sender)
-                                && let Ok(mut mp) = bft_mempool.write()
+                        P2pEvent::PeerBanned { peer, reason } => {
+                            warn!(
+                                %peer,
+                                %reason,
+                                banned_peers = bft_p2p.banned_peers_count(),
+                                "peer banned for misbehavior"
+                            );
+                        }
+                        P2pEvent::GossipTransaction { from, tx } => {
+                            let misbehavior_reason = if let Ok(sender_acct) =
+                                bft_store.get_account(&tx.unsigned.sender)
                             {
-                                let _ = mp.submit(tx, sender_acct);
+                                let submit_res = bft_mempool
+                                    .write()
+                                    .ok()
+                                    .map(|mut mp| mp.submit(tx, sender_acct));
+                                match submit_res {
+                                    Some(Err(err))
+                                        if matches!(
+                                            err,
+                                            eleva_mempool::MempoolError::Core(_)
+                                                | eleva_mempool::MempoolError::Crypto(_)
+                                        ) =>
+                                    {
+                                        Some(format!("invalid gossip tx: {err}"))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = misbehavior_reason {
+                                // Strike peers flooding invalid ML-DSA-87 signatures or malformed txs.
+                                let _ = bft_p2p.report_peer_misbehavior(from, reason).await;
                             }
                         }
-                        P2pEvent::GossipConsensus { message, .. } => {
+                        P2pEvent::GossipConsensus { from, message } => {
                             match engine.on_message(message) {
                                 Ok(step_res) => {
                                     if let Some(ev) = step_res.equivocation {
@@ -587,7 +662,10 @@ async fn run_testnet_validator(
                                     }
                                 }
                                 Err(err) => {
-                                    warn!("rejected inbound consensus message: {err}");
+                                    warn!(%from, "rejected inbound consensus message: {err}");
+                                    let _ = bft_p2p
+                                        .report_peer_misbehavior(from, format!("invalid consensus msg: {err}"))
+                                        .await;
                                 }
                             }
                         }
@@ -607,9 +685,9 @@ async fn run_testnet_validator(
                                     let mut blocks = Vec::new();
                                     for offset in 0..count {
                                         let h = from_height.saturating_add(offset as u64);
-                                        if let (Ok(Some(block)), Some(qc)) = (
+                                        if let (Ok(Some(block)), Ok(Some(qc))) = (
                                             bft_store.get_block_by_height(h),
-                                            engine.qc_for_height(h).cloned(),
+                                            engine.load_qc_for_height(h),
                                         ) {
                                             blocks.push(FinalizedBlock { block, qc });
                                         } else {
