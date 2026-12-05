@@ -7,13 +7,20 @@ use eleva_core::{
     DEFAULT_MIN_TX_FEE, GenesisAllocation, GenesisConfig, MAX_BLOCK_BYTES, MAX_BLOCK_TXS,
     MAX_SUPPLY_ATOMIC, Transaction, format_elv, parse_elv,
 };
-use eleva_crypto::{Address, EncryptedKeystore, KeyPair, Network, SignatureAlgorithm, raw_sha384};
+use eleva_crypto::{
+    Address, EncryptedKeystore, KdfParams, KeyPair, Network, SignatureAlgorithm, raw_sha384,
+};
 use eleva_mempool::{Mempool, MempoolConfig};
 use eleva_network::{
     Multiaddr, P2pConfig, P2pEvent, PeerId, SyncRequest, SyncResponse, build_blocks_response,
     spawn_p2p_with_peers_counter,
 };
 use eleva_node::sync::{BlockSync, SYNC_STATUS_POLL_INTERVAL};
+use eleva_node::testnet::{
+    DEFAULT_FAUCET_ALLOCATION_ELV, FAUCET_PASSWORD_ENV, TestnetGenesisFile, TestnetInitParams,
+    VALIDATOR_PASSWORD_ENV, generate_testnet, multiaddr_is_loopback, resolve_password,
+    socket_is_loopback,
+};
 use eleva_node::{
     ElevaNode, GENESIS_FILENAME, LEDGER_DB_FILENAME, NodeConfig, current_unix_ms,
 };
@@ -52,8 +59,13 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long)]
         validator_keystore: PathBuf,
+        /// Validator keystore password (visible in the process list; prefer
+        /// --validator-password-file or ELEVA_VALIDATOR_PASSWORD).
         #[arg(long)]
-        validator_password: String,
+        validator_password: Option<String>,
+        /// File whose first line is the validator keystore password.
+        #[arg(long)]
+        validator_password_file: Option<PathBuf>,
         /// Bech32m address receiving the deterministic testnet genesis supply (100,000,000 ELV).
         #[arg(long)]
         treasury_address: String,
@@ -76,16 +88,26 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long)]
         validator_keystore: PathBuf,
+        /// Validator keystore password (visible in the process list; prefer
+        /// --validator-password-file or ELEVA_VALIDATOR_PASSWORD).
         #[arg(long)]
-        validator_password: String,
+        validator_password: Option<String>,
+        /// File whose first line is the validator keystore password.
+        #[arg(long)]
+        validator_password_file: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:8545")]
         rpc_addr: SocketAddr,
         #[arg(long, default_value_t = 3000)]
         block_time_ms: u64,
         #[arg(long)]
         faucet_keystore: Option<PathBuf>,
+        /// Faucet keystore password (visible in the process list; prefer
+        /// --faucet-password-file or ELEVA_FAUCET_PASSWORD).
         #[arg(long)]
         faucet_password: Option<String>,
+        /// File whose first line is the faucet keystore password.
+        #[arg(long)]
+        faucet_password_file: Option<PathBuf>,
         #[arg(long, default_value = "100")]
         faucet_drip_elv: String,
         #[arg(long, default_value_t = 60)]
@@ -104,13 +126,69 @@ enum Command {
         faucet_drip_elv: String,
         #[arg(long, default_value_t = 60)]
         faucet_cooldown_secs: u64,
+        /// Allow binding the devnet RPC (with its hardcoded, publicly known keystore password and
+        /// funded faucet) to a non-loopback address. INSECURE: anyone who can reach the port can
+        /// drain the faucet.
+        #[arg(long, default_value_t = false)]
+        insecure_allow_public_devnet: bool,
     },
-    /// Multi-node experimental Tendermint BFT testnet validator over libp2p (ML-DSA-87 QCs).
-    Testnet {
+    /// Generate public-testnet key material: one random ML-DSA-87 validator keystore per
+    /// validator, a random faucet keystore with a bounded allocation, and a genesis /
+    /// validator-set file containing public keys only.
+    TestnetInit {
         #[arg(long)]
-        validator_index: u32,
+        out_dir: PathBuf,
         #[arg(long, default_value_t = 4)]
         validator_count: u32,
+        /// File whose first line is the password for every validator keystore
+        /// (or set ELEVA_VALIDATOR_PASSWORD).
+        #[arg(long)]
+        validator_password_file: Option<PathBuf>,
+        /// File whose first line is the faucet keystore password (or set ELEVA_FAUCET_PASSWORD).
+        #[arg(long)]
+        faucet_password_file: Option<PathBuf>,
+        /// Faucet genesis allocation in whole ELV (bounded; the rest of the supply is unallocated).
+        #[arg(long, default_value_t = DEFAULT_FAUCET_ALLOCATION_ELV)]
+        faucet_allocation_elv: u64,
+        /// Genesis timestamp (Unix ms); defaults to now.
+        #[arg(long)]
+        genesis_timestamp_ms: Option<u64>,
+        /// Exit successfully without changes if the genesis file already exists (for
+        /// idempotent container init steps).
+        #[arg(long, default_value_t = false)]
+        skip_if_exists: bool,
+    },
+    /// Multi-node experimental Tendermint BFT testnet validator over libp2p (ML-DSA-87 QCs).
+    ///
+    /// Run from files written by `testnet-init` with --genesis-file / --validator-keystore.
+    /// The legacy --validator-index mode uses publicly derivable keys and is only allowed with a
+    /// loopback P2P listener unless --insecure-deterministic-keys-on-public-network is passed.
+    Testnet {
+        /// Genesis / validator-set file written by `testnet-init`.
+        #[arg(long)]
+        genesis_file: Option<PathBuf>,
+        /// This validator's keystore written by `testnet-init`.
+        #[arg(long)]
+        validator_keystore: Option<PathBuf>,
+        /// File whose first line is the validator keystore password
+        /// (or set ELEVA_VALIDATOR_PASSWORD).
+        #[arg(long)]
+        validator_password_file: Option<PathBuf>,
+        /// Faucet keystore (enables the RPC faucet on this node).
+        #[arg(long)]
+        faucet_keystore: Option<PathBuf>,
+        /// File whose first line is the faucet keystore password (or set ELEVA_FAUCET_PASSWORD).
+        #[arg(long)]
+        faucet_password_file: Option<PathBuf>,
+        /// LEGACY: index into the publicly derivable deterministic validator keys.
+        #[arg(long)]
+        validator_index: Option<u32>,
+        #[arg(long, default_value_t = 4)]
+        validator_count: u32,
+        /// Allow the legacy deterministic keys with a non-loopback P2P listener. INSECURE:
+        /// anyone can derive every validator key and the faucet key from public source code.
+        #[arg(long, default_value_t = false)]
+        insecure_deterministic_keys_on_public_network: bool,
         #[arg(long, default_value = "./data/testnet")]
         data_dir: PathBuf,
         #[arg(long, default_value = "/ip4/0.0.0.0/tcp/9000")]
@@ -156,8 +234,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             validator_keystore,
             validator_password,
+            validator_password_file,
             treasury_address,
         } => {
+            let validator_password = resolve_password(
+                validator_password,
+                validator_password_file.as_deref(),
+                VALIDATOR_PASSWORD_ENV,
+                "validator",
+            )?;
             let ks = EncryptedKeystore::load_from_file(&validator_keystore)?;
             let proposer = ks.decrypt_keypair(&validator_password)?;
             let (network, treasury_addr) = Address::from_bech32m(&treasury_address)?;
@@ -230,14 +315,22 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             validator_keystore,
             validator_password,
+            validator_password_file,
             rpc_addr,
             block_time_ms,
             faucet_keystore,
             faucet_password,
+            faucet_password_file,
             faucet_drip_elv,
             faucet_cooldown_secs,
         } => {
             init_tracing();
+            let validator_password = resolve_password(
+                validator_password,
+                validator_password_file.as_deref(),
+                VALIDATOR_PASSWORD_ENV,
+                "validator",
+            )?;
             let val_ks = EncryptedKeystore::load_from_file(&validator_keystore)?;
             let validator_kp = val_ks.decrypt_keypair(&validator_password)?;
             let node = ElevaNode::restart(&data_dir, validator_kp)?;
@@ -245,8 +338,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let faucet_config = match faucet_keystore {
                 Some(ks_path) => {
-                    let pass = faucet_password.ok_or(
-                        "--faucet-password is required whenever --faucet-keystore is provided",
+                    let pass = resolve_password(
+                        faucet_password,
+                        faucet_password_file.as_deref(),
+                        FAUCET_PASSWORD_ENV,
+                        "faucet",
                     )?;
                     let fks = EncryptedKeystore::load_from_file(&ks_path)?;
                     let fkp = fks.decrypt_keypair(&pass)?;
@@ -270,8 +366,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             block_time_ms,
             faucet_drip_elv,
             faucet_cooldown_secs,
+            insecure_allow_public_devnet,
         } => {
             init_tracing();
+            if !socket_is_loopback(&rpc_addr) {
+                if !insecure_allow_public_devnet {
+                    return Err(format!(
+                        "refusing to bind the devnet RPC to non-loopback address {rpc_addr}: devnet \
+                         keystores use a hardcoded public password and the faucet is funded. Bind \
+                         to 127.0.0.1, or pass --insecure-allow-public-devnet if you really mean it."
+                    )
+                    .into());
+                }
+                warn!(%rpc_addr, "INSECURE: devnet RPC with publicly known keystore password exposed on a non-loopback address");
+            }
             let drip_amount = parse_elv(&faucet_drip_elv)?;
             let genesis_path = data_dir.join(GENESIS_FILENAME);
             let db_path = data_dir.join(LEDGER_DB_FILENAME);
@@ -370,9 +478,69 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let service = RpcService::new(engine, RpcConfig::new(network), Some(faucet_cfg))?;
             serve_live_daemon(service, rpc_addr, block_time_ms).await
         }
+        Command::TestnetInit {
+            out_dir,
+            validator_count,
+            validator_password_file,
+            faucet_password_file,
+            faucet_allocation_elv,
+            genesis_timestamp_ms,
+            skip_if_exists,
+        } => {
+            let genesis_path = out_dir.join(eleva_node::testnet::TESTNET_GENESIS_FILENAME);
+            if skip_if_exists && genesis_path.exists() {
+                TestnetGenesisFile::load(&genesis_path)?;
+                println!("{} already exists; leaving testnet key material unchanged", genesis_path.display());
+                return Ok(());
+            }
+            let validator_password = resolve_password(
+                None,
+                validator_password_file.as_deref(),
+                VALIDATOR_PASSWORD_ENV,
+                "validator",
+            )?;
+            let faucet_password = resolve_password(
+                None,
+                faucet_password_file.as_deref(),
+                FAUCET_PASSWORD_ENV,
+                "faucet",
+            )?;
+            let out = generate_testnet(&TestnetInitParams {
+                out_dir: &out_dir,
+                validator_count,
+                validator_password: &validator_password,
+                faucet_password: &faucet_password,
+                faucet_allocation_elv,
+                genesis_timestamp_ms: genesis_timestamp_ms.unwrap_or_else(current_unix_ms),
+                kdf: KdfParams::default(),
+            })?;
+            println!("Generated Eleva testnet key material in {}", out_dir.display());
+            println!("  genesis / validator set (public) : {}", out.genesis_path.display());
+            for (i, (ks, v)) in out
+                .validator_keystores
+                .iter()
+                .zip(&out.genesis.validators)
+                .enumerate()
+            {
+                println!("  validator {i} keystore (SECRET)    : {} ({})", ks.display(), v.address);
+            }
+            println!(
+                "  faucet keystore (SECRET)         : {} ({} ELV)",
+                out.faucet_keystore.display(),
+                faucet_allocation_elv
+            );
+            println!("Distribute each validator keystore ONLY to its operator; share the genesis file with everyone.");
+            Ok(())
+        }
         Command::Testnet {
+            genesis_file,
+            validator_keystore,
+            validator_password_file,
+            faucet_keystore,
+            faucet_password_file,
             validator_index,
             validator_count,
+            insecure_deterministic_keys_on_public_network,
             data_dir,
             p2p_listen,
             bootnodes,
@@ -382,11 +550,65 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             faucet_cooldown_secs,
         } => {
             init_tracing();
+            let listen_addr: Multiaddr = p2p_listen.parse()?;
+            let keys = match (genesis_file, validator_keystore, validator_index) {
+                (Some(genesis_file), Some(validator_keystore), None) => {
+                    let file = TestnetGenesisFile::load(&genesis_file)?;
+                    let validator_password = resolve_password(
+                        None,
+                        validator_password_file.as_deref(),
+                        VALIDATOR_PASSWORD_ENV,
+                        "validator",
+                    )?;
+                    let local_kp = EncryptedKeystore::load_from_file(&validator_keystore)?
+                        .decrypt_keypair(&validator_password)?;
+                    let faucet_kp = match faucet_keystore {
+                        Some(path) => {
+                            let pass = resolve_password(
+                                None,
+                                faucet_password_file.as_deref(),
+                                FAUCET_PASSWORD_ENV,
+                                "faucet",
+                            )?;
+                            Some(EncryptedKeystore::load_from_file(&path)?.decrypt_keypair(&pass)?)
+                        }
+                        None => None,
+                    };
+                    TestnetKeys {
+                        genesis: file.genesis_config()?,
+                        validators: file.validator_set()?,
+                        local_kp,
+                        faucet_kp,
+                        deterministic: false,
+                    }
+                }
+                (None, None, Some(validator_index)) => {
+                    if !multiaddr_is_loopback(&listen_addr) {
+                        if !insecure_deterministic_keys_on_public_network {
+                            return Err(format!(
+                                "refusing to run the legacy deterministic-key testnet with a \
+                                 non-loopback P2P listener ({listen_addr}): every validator and \
+                                 faucet key is derivable from public source code. Generate real \
+                                 keys with `elevad testnet-init` and pass --genesis-file / \
+                                 --validator-keystore, listen on 127.0.0.1, or pass \
+                                 --insecure-deterministic-keys-on-public-network."
+                            )
+                            .into());
+                        }
+                        warn!(%listen_addr, "INSECURE: publicly derivable deterministic validator keys on a non-loopback P2P listener");
+                    }
+                    deterministic_testnet_keys(validator_index, validator_count)?
+                }
+                _ => {
+                    return Err("pass either --genesis-file and --validator-keystore (recommended) \
+                                or the legacy --validator-index, not a mix"
+                        .into());
+                }
+            };
             run_testnet_validator(
-                validator_index,
-                validator_count,
+                keys,
                 data_dir,
-                p2p_listen,
+                listen_addr,
                 bootnodes,
                 rpc_addr,
                 block_time_ms,
@@ -408,18 +630,20 @@ fn derive_testnet_seed(label: &str) -> [u8; 32] {
     seed
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_testnet_validator(
+/// Key material and genesis for one testnet validator process.
+struct TestnetKeys {
+    genesis: GenesisConfig,
+    validators: ValidatorSet,
+    local_kp: KeyPair,
+    faucet_kp: Option<KeyPair>,
+    deterministic: bool,
+}
+
+/// LEGACY deterministic testnet keys (publicly derivable; local experiments only).
+fn deterministic_testnet_keys(
     validator_index: u32,
     validator_count: u32,
-    data_dir: PathBuf,
-    p2p_listen: String,
-    bootnodes: Vec<String>,
-    rpc_addr: SocketAddr,
-    block_time_ms: u64,
-    faucet_drip_elv: String,
-    faucet_cooldown_secs: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<TestnetKeys, Box<dyn std::error::Error>> {
     if validator_count < 4 {
         return Err("Tendermint BFT testnet requires --validator-count >= 4 (n = 3f + 1)".into());
     }
@@ -428,12 +652,6 @@ async fn run_testnet_validator(
             "--validator-index {validator_index} must be < --validator-count {validator_count}"
         )
         .into());
-    }
-
-    let listen_addr: Multiaddr = p2p_listen.parse()?;
-    let mut boot_addrs = Vec::with_capacity(bootnodes.len());
-    for b in bootnodes {
-        boot_addrs.push(b.parse::<Multiaddr>()?);
     }
 
     // Derive deterministic TESTNET-ONLY ML-DSA-87 validator & faucet keypairs.
@@ -455,7 +673,6 @@ async fn run_testnet_validator(
     let faucet_seed = derive_testnet_seed("ELEVA-EXPERIMENTAL-TESTNET-FAUCET-SEED-v1");
     let faucet_kp = KeyPair::from_seed(SignatureAlgorithm::MlDsa87, &faucet_seed)?;
     let faucet_addr = Address::from_public_key(faucet_kp.public_key());
-    let drip_amount = parse_elv(&faucet_drip_elv)?;
 
     let genesis = GenesisConfig {
         chain_id: Network::Testnet.chain_id(),
@@ -467,6 +684,44 @@ async fn run_testnet_validator(
             label: "Experimental Testnet Faucet Treasury (100M ELV)".into(),
         }],
     };
+    Ok(TestnetKeys {
+        genesis,
+        validators,
+        local_kp,
+        faucet_kp: (validator_index == 0).then_some(faucet_kp),
+        deterministic: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_testnet_validator(
+    keys: TestnetKeys,
+    data_dir: PathBuf,
+    listen_addr: Multiaddr,
+    bootnodes: Vec<String>,
+    rpc_addr: SocketAddr,
+    block_time_ms: u64,
+    faucet_drip_elv: String,
+    faucet_cooldown_secs: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let TestnetKeys {
+        genesis,
+        validators,
+        local_kp,
+        faucet_kp,
+        deterministic,
+    } = keys;
+    let mut boot_addrs = Vec::with_capacity(bootnodes.len());
+    for b in bootnodes {
+        boot_addrs.push(b.parse::<Multiaddr>()?);
+    }
+    let drip_amount = parse_elv(&faucet_drip_elv)?;
+    let validator_count = validators.len();
+    let validator_index = validators
+        .validators()
+        .iter()
+        .position(|v| v.address == Address::from_public_key(local_kp.public_key()))
+        .ok_or("validator keystore does not belong to the genesis validator set")?;
 
     std::fs::create_dir_all(&data_dir)?;
     let db_path = data_dir.join(LEDGER_DB_FILENAME);
@@ -503,15 +758,11 @@ async fn run_testnet_validator(
 
     let (tx_gossip_tx, mut tx_gossip_rx) = mpsc::unbounded_channel::<Transaction>();
 
-    let faucet_cfg = if validator_index == 0 {
-        Some(FaucetConfig {
-            keypair: faucet_kp,
-            drip_amount,
-            cooldown_secs: faucet_cooldown_secs,
-        })
-    } else {
-        None
-    };
+    let faucet_cfg = faucet_kp.map(|keypair| FaucetConfig {
+        keypair,
+        drip_amount,
+        cooldown_secs: faucet_cooldown_secs,
+    });
 
     let service = RpcService::new_bft(
         Arc::clone(&store),
@@ -532,7 +783,11 @@ async fn run_testnet_validator(
     let st = service.status()?;
     println!("========================================================================");
     println!("  PROJECT ELEVA (ELV) — TENDERMINT BFT TESTNET VALIDATOR #{validator_index}/{validator_count}");
-    println!("  NOTICE: EXPERIMENTAL TESTNET ONLY — deterministic keys, ZERO real value");
+    if deterministic {
+        println!("  NOTICE: EXPERIMENTAL TESTNET ONLY — PUBLICLY DERIVABLE deterministic keys, ZERO real value");
+    } else {
+        println!("  NOTICE: EXPERIMENTAL TESTNET ONLY — ZERO real value");
+    }
     println!("  Consensus        : Tendermint BFT (quorum >= {}/{validator_count} ML-DSA-87 QCs)", engine.validators().quorum_threshold());
     println!("  Validator addr   : {}", engine.local_address().to_bech32m(Network::Testnet)?);
     println!("  Local PeerId     : {}", p2p.local_peer_id());
@@ -547,7 +802,7 @@ async fn run_testnet_validator(
     let bft_rpc = service.clone();
     let bft_p2p = p2p.clone();
     let cadence = Duration::from_millis(block_time_ms.max(500));
-    let mut block_sync = BlockSync::new(Network::Testnet.chain_id(), store.chain_meta()?.genesis_hash);
+    let mut block_sync = BlockSync::new(genesis.chain_id, store.chain_meta()?.genesis_hash);
 
     let bft_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(cadence);

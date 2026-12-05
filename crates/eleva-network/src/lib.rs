@@ -35,7 +35,7 @@ pub mod service;
 
 pub use behaviour::ElevaBehaviour;
 pub use error::NetworkError;
-pub use libp2p::{Multiaddr, PeerId, request_response::ResponseChannel};
+pub use libp2p::{Multiaddr, PeerId, multiaddr, request_response::ResponseChannel};
 pub use protocol::{
     ElevaSyncCodec, MAX_GOSSIP_MESSAGE_BYTES, MAX_SYNC_BLOCKS_PER_REQUEST, MAX_SYNC_ERROR_BYTES,
     MAX_SYNC_QC_BYTES, MAX_SYNC_REQUEST_BYTES, MAX_SYNC_RESPONSE_BYTES, SYNC_PROTOCOL,

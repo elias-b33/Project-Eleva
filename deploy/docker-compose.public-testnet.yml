@@ -2,7 +2,11 @@
 # Project Eleva (ELV) — Public Experimental 4-Node Tendermint BFT Testnet Stack
 # ==============================================================================
 # NOTICE: EXPERIMENTAL RESEARCH TESTNET ONLY.
-# - Uses deterministic testnet validator keys & test ELV supply (ZERO real value).
+# - Validator and faucet keys are generated randomly on first start by the
+#   one-shot `eleva-init` service (`elevad testnet-init`) and stored in
+#   password-encrypted keystores in the `eleva-keys` volume; passwords come from
+#   Docker secrets (deploy/secrets/*.txt), never from the command line.
+# - Test ELV only (ZERO real value); the faucet holds a bounded 1,000,000 ELV.
 # - Runs 4 Tendermint BFT validators (n = 4, quorum = 3, tolerates f = 1 fault)
 #   authenticated with NIST FIPS 204 ML-DSA-87 Quorum Certificates over libp2p.
 # - NOT production-ready and NOT externally security audited.
@@ -13,6 +17,11 @@
 # Setup & Usage (from repository root):
 #   cp deploy/.env.example deploy/.env
 #   # Edit deploy/.env to set ELEVA_RPC_DOMAIN=rpc.testnet.yourdomain.com
+#   # Create keystore passwords readable by the container user (uid 10001):
+#   umask 077 && mkdir -p deploy/secrets
+#   openssl rand -base64 32 > deploy/secrets/validator_password.txt
+#   openssl rand -base64 32 > deploy/secrets/faucet_password.txt
+#   sudo chown 10001:10001 deploy/secrets/*.txt && sudo chmod 0400 deploy/secrets/*.txt
 #   docker compose -f deploy/docker-compose.public-testnet.yml up -d --build
 #
 # Validate compose schema without starting containers:
@@ -49,16 +58,71 @@ x-eleva-common: &eleva-common
     retries: 10
     start_period: 15s
 
+secrets:
+  validator_password:
+    file: ./secrets/validator_password.txt
+  faucet_password:
+    file: ./secrets/faucet_password.txt
+
 services:
+  # One-shot: generates random validator/faucet keystores + the public genesis file on first
+  # start and exits; on later starts it leaves the existing key material untouched.
+  eleva-init:
+    image: eleva-node:testnet
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: eleva-init
+    restart: "no"
+    command:
+      - testnet-init
+      - --out-dir
+      - /keys
+      - --validator-count
+      - "4"
+      - --validator-password-file
+      - /run/secrets/validator_password
+      - --faucet-password-file
+      - /run/secrets/faucet_password
+      - --faucet-allocation-elv
+      - "1000000"
+      - --skip-if-exists
+    secrets:
+      - validator_password
+      - faucet_password
+    volumes:
+      - eleva-keys:/keys
+    healthcheck:
+      disable: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - eleva-testnet
+
   eleva-node-0:
     <<: *eleva-common
     container_name: eleva-node-0
+    depends_on:
+      eleva-init:
+        condition: service_completed_successfully
+    secrets:
+      - validator_password
+      - faucet_password
     command:
       - testnet
-      - --validator-index
-      - "0"
-      - --validator-count
-      - "4"
+      - --genesis-file
+      - /keys/testnet-genesis.json
+      - --validator-keystore
+      - /keys/validator-0.keystore.json
+      - --validator-password-file
+      - /run/secrets/validator_password
+      - --faucet-keystore
+      - /keys/faucet.keystore.json
+      - --faucet-password-file
+      - /run/secrets/faucet_password
       - --data-dir
       - /data
       - --p2p-listen
@@ -71,6 +135,7 @@ services:
       - "9000:9000/tcp"
     volumes:
       - eleva-node-0-data:/data
+      - eleva-keys:/keys:ro
     networks:
       eleva-testnet:
         ipv4_address: 172.28.0.10
@@ -79,14 +144,20 @@ services:
     <<: *eleva-common
     container_name: eleva-node-1
     depends_on:
+      eleva-init:
+        condition: service_completed_successfully
       eleva-node-0:
         condition: service_healthy
+    secrets:
+      - validator_password
     command:
       - testnet
-      - --validator-index
-      - "1"
-      - --validator-count
-      - "4"
+      - --genesis-file
+      - /keys/testnet-genesis.json
+      - --validator-keystore
+      - /keys/validator-1.keystore.json
+      - --validator-password-file
+      - /run/secrets/validator_password
       - --data-dir
       - /data
       - --p2p-listen
@@ -97,6 +168,7 @@ services:
       - /ip4/172.28.0.10/tcp/9000
     volumes:
       - eleva-node-1-data:/data
+      - eleva-keys:/keys:ro
     networks:
       eleva-testnet:
         ipv4_address: 172.28.0.11
@@ -105,14 +177,20 @@ services:
     <<: *eleva-common
     container_name: eleva-node-2
     depends_on:
+      eleva-init:
+        condition: service_completed_successfully
       eleva-node-0:
         condition: service_healthy
+    secrets:
+      - validator_password
     command:
       - testnet
-      - --validator-index
-      - "2"
-      - --validator-count
-      - "4"
+      - --genesis-file
+      - /keys/testnet-genesis.json
+      - --validator-keystore
+      - /keys/validator-2.keystore.json
+      - --validator-password-file
+      - /run/secrets/validator_password
       - --data-dir
       - /data
       - --p2p-listen
@@ -125,6 +203,7 @@ services:
       - /ip4/172.28.0.11/tcp/9000
     volumes:
       - eleva-node-2-data:/data
+      - eleva-keys:/keys:ro
     networks:
       eleva-testnet:
         ipv4_address: 172.28.0.12
@@ -133,14 +212,20 @@ services:
     <<: *eleva-common
     container_name: eleva-node-3
     depends_on:
+      eleva-init:
+        condition: service_completed_successfully
       eleva-node-0:
         condition: service_healthy
+    secrets:
+      - validator_password
     command:
       - testnet
-      - --validator-index
-      - "3"
-      - --validator-count
-      - "4"
+      - --genesis-file
+      - /keys/testnet-genesis.json
+      - --validator-keystore
+      - /keys/validator-3.keystore.json
+      - --validator-password-file
+      - /run/secrets/validator_password
       - --data-dir
       - /data
       - --p2p-listen
@@ -155,6 +240,7 @@ services:
       - /ip4/172.28.0.12/tcp/9000
     volumes:
       - eleva-node-3-data:/data
+      - eleva-keys:/keys:ro
     networks:
       eleva-testnet:
         ipv4_address: 172.28.0.13
@@ -198,6 +284,8 @@ networks:
         - subnet: 172.28.0.0/24
 
 volumes:
+  # Encrypted validator/faucet keystores + public genesis file (written once by eleva-init).
+  eleva-keys:
   eleva-node-0-data:
   eleva-node-1-data:
   eleva-node-2-data:
