@@ -14,4 +14,7 @@ pub use bft::{
 pub use error::ConsensusError;
 pub use single_node::SingleNodeEngine;
 pub use types::{ConsensusMode, FinalityStatus, SealedBlock};
-pub use wal::{ConsensusWal, SignedVoteMap, WAL_MAGIC, WAL_PAYLOAD_LEN, WAL_RECORD_LEN};
+pub use wal::{
+    ConsensusWal, MAX_WAL_RECORD_PAYLOAD, SignedVoteMap, WAL_HEADER_LEN, WAL_MAGIC, WAL_MAGIC_V1,
+    WAL_RECORD_OVERHEAD, WalRecord,
+};

@@ -476,6 +476,23 @@ async fn run_testnet_validator(
         local_kp,
         &wal_path,
     )?;
+    if engine.wal_truncated_tail_bytes() > 0 {
+        warn!(
+            bytes = engine.wal_truncated_tail_bytes(),
+            wal = %wal_path.display(),
+            "truncated a torn (partially written) tail record from the BFT WAL after a crash; \
+             the record was never fsynced and therefore never broadcast"
+        );
+    }
+    if engine.locked_value().is_some() || !engine.rebroadcast_messages().is_empty() {
+        info!(
+            height = engine.height(),
+            round = engine.round(),
+            step = ?engine.step(),
+            locked_round = ?engine.locked_round(),
+            "restored Tendermint lock/vote state from the BFT WAL"
+        );
+    }
 
     let mut mp_cfg = MempoolConfig::new(Network::Testnet.chain_id());
     mp_cfg.min_tx_fee = DEFAULT_MIN_TX_FEE;
@@ -531,6 +548,9 @@ async fn run_testnet_validator(
     let bft_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(cadence);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // After a restart, re-broadcast the proposal/votes recorded in the WAL verbatim (never
+        // re-signed) once enough peers are connected to hear them.
+        let mut rebroadcast_pending = true;
 
         loop {
             tokio::select! {
@@ -672,6 +692,12 @@ async fn run_testnet_validator(
                     let min_peers = (engine.validators().quorum_threshold() as usize).saturating_sub(1);
                     if bft_p2p.connected_peers_count() < min_peers {
                         continue;
+                    }
+                    if rebroadcast_pending {
+                        rebroadcast_pending = false;
+                        for msg in engine.rebroadcast_messages() {
+                            let _ = bft_p2p.broadcast_consensus(msg).await;
+                        }
                     }
                     let round = engine.round();
                     if engine.step() == BftStep::Propose

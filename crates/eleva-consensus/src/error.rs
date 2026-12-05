@@ -53,4 +53,16 @@ pub enum ConsensusError {
 
     #[error("corrupted consensus WAL: {0}")]
     CorruptedWal(String),
+
+    #[error("unsupported consensus WAL format: {0}")]
+    UnsupportedWalFormat(String),
+
+    #[error("consensus WAL does not belong to this chain/validator: {0}")]
+    WalBindingMismatch(String),
+
+    #[error("consensus WAL is locked: {0}")]
+    WalLocked(String),
+
+    #[error("consensus state could not be restored from the WAL: {0}")]
+    WalRecovery(String),
 }

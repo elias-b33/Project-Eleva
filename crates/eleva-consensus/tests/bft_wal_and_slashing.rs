@@ -1,7 +1,7 @@
 use eleva_consensus::{
     BftStep, ConsensusError, ConsensusMessage, ConsensusWal, EquivocationEvidence, Proposal,
-    TendermintEngine, ValidatorInfo, ValidatorSet, Vote, VoteType, WAL_MAGIC, WAL_RECORD_LEN,
-    validator_set_from_pos_state, verify_and_slash_equivocation,
+    TendermintEngine, ValidatorInfo, ValidatorSet, Vote, VoteType, WAL_HEADER_LEN, WAL_MAGIC_V1,
+    WalRecord, validator_set_from_pos_state, verify_and_slash_equivocation,
 };
 use eleva_core::{
     BASE_UNITS_PER_ELV, ChainConfig, CoreError, DEFAULT_MIN_TX_FEE, GenesisAllocation,
@@ -57,6 +57,10 @@ fn basic_genesis_config(holder: Address) -> GenesisConfig {
     }
 }
 
+fn wal_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).expect("wal metadata").len()
+}
+
 #[test]
 fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
     let tmp = tempdir().expect("create tempdir");
@@ -84,6 +88,7 @@ fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
         .find(|kp| Address::from_public_key(kp.public_key()) != proposer_addr)
         .expect("honest validator keypair")
         .clone();
+    let honest_addr = Address::from_public_key(honest_kp.public_key());
 
     // Build two distinct valid blocks at (height=1, round=0) from the round-0 proposer.
     let (genesis_block, genesis_state) = genesis_cfg.build_genesis().expect("build genesis");
@@ -115,7 +120,7 @@ fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
         Proposal::sign_new(chain_id, 0, None, block_b, &proposer_kp).expect("sign proposal B");
 
     // 1. Start honest validator with crash-safe WAL and emit a real ML-DSA-87 Prevote at (1, 0).
-    {
+    let prevote_a = {
         let store = RedbLedgerStore::open_or_create(&db_path).expect("open redb");
         let mut engine = TendermintEngine::initialize_or_load_with_wal(
             store,
@@ -127,16 +132,16 @@ fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
         .expect("initialize engine with WAL");
 
         assert_eq!(
-            std::fs::metadata(&wal_path).expect("wal metadata").len(),
-            WAL_MAGIC.len() as u64,
-            "fresh WAL must contain exact 12-byte magic header"
+            wal_len(&wal_path),
+            WAL_HEADER_LEN as u64,
+            "fresh WAL must contain exactly the v2 header"
         );
 
         let res = engine
             .on_message(ConsensusMessage::Proposal(Box::new(proposal_a)))
             .expect("process proposal A");
         assert_eq!(res.outbound.len(), 1, "must emit exactly one Prevote");
-        match &res.outbound[0] {
+        let vote = match &res.outbound[0] {
             ConsensusMessage::Vote(v) => {
                 assert_eq!(v.height, 1);
                 assert_eq!(v.round, 0);
@@ -144,19 +149,20 @@ fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
                 assert_eq!(v.block_hash, Some(hash_a));
                 v.verify(&validators, chain_id)
                     .expect("emitted ML-DSA-87 prevote must verify");
+                v.clone()
             }
             other => panic!("expected Prevote message, got {other:?}"),
-        }
-
-        assert_eq!(
-            std::fs::metadata(&wal_path).expect("wal metadata").len(),
-            (WAL_MAGIC.len() + WAL_RECORD_LEN) as u64,
-            "WAL must contain magic header + exactly one 110-byte fsynced record"
+        };
+        assert!(
+            wal_len(&wal_path) > WAL_HEADER_LEN as u64,
+            "the signed prevote must be fsynced into the WAL before it is returned"
         );
 
         // Simulate abrupt crash / power loss before block commit!
         drop(engine);
-    }
+        vote
+    };
+    let len_after_prevote = wal_len(&wal_path);
 
     // 2. Cold restart from same redb + bft.wal and feed conflicting Proposal B at (height=1, round=0).
     {
@@ -171,7 +177,16 @@ fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
         .expect("cold-restart engine with WAL");
         assert_eq!(restarted.height(), 1);
         assert_eq!(restarted.round(), 0);
-        assert_eq!(restarted.step(), BftStep::Propose);
+        assert_eq!(
+            restarted.step(),
+            BftStep::Prevote,
+            "restart resumes at the step of the recorded prevote"
+        );
+        assert_eq!(
+            restarted.rebroadcast_messages(),
+            vec![ConsensusMessage::Vote(prevote_a.clone())],
+            "the recorded prevote is available for verbatim re-broadcast"
+        );
 
         let conflict_res = restarted
             .on_message(ConsensusMessage::Proposal(Box::new(proposal_b)))
@@ -181,15 +196,16 @@ fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
             "WAL must block emitting a conflicting Prevote(hash_b) at (height=1, round=0)"
         );
         assert_eq!(
-            std::fs::metadata(&wal_path).expect("wal metadata").len(),
-            (WAL_MAGIC.len() + WAL_RECORD_LEN) as u64,
-            "WAL size must remain unchanged when duplicate vote is blocked"
+            wal_len(&wal_path),
+            len_after_prevote,
+            "WAL size must remain unchanged when a conflicting vote is blocked"
         );
         drop(restarted);
     }
 
-    // 3. Cold restart again and trigger Propose timeout at (height=1, round=0) -> must NOT emit Prevote(nil),
-    //    but subsequent Prevote timeout CAN still safely emit Precommit(nil) to preserve liveness.
+    // 3. Cold restart again, force the Propose step at (1, 0) and time out: the engine must
+    //    re-broadcast the recorded Prevote(hash_a) verbatim and never sign Prevote(nil); the
+    //    next timeout may still sign Precommit(nil) to preserve liveness.
     {
         let store = RedbLedgerStore::open_or_create(&db_path).expect("reopen redb #2");
         let mut restarted = TendermintEngine::initialize_or_load_with_wal(
@@ -200,18 +216,19 @@ fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
             &wal_path,
         )
         .expect("cold-restart engine #2");
+        restarted
+            .start_round(0, Vec::new(), GENESIS_TIMESTAMP_MS + 3_000)
+            .expect("re-enter round 0");
         assert_eq!(restarted.step(), BftStep::Propose);
 
         let propose_timeout_out = restarted.on_timeout().expect("propose timeout");
-        assert!(
-            propose_timeout_out.is_empty(),
-            "WAL must block emitting conflicting Prevote(nil) on timeout at (height=1, round=0)"
+        assert_eq!(
+            propose_timeout_out,
+            vec![ConsensusMessage::Vote(prevote_a.clone())],
+            "timeout must re-broadcast the recorded Prevote(hash_a), never sign Prevote(nil)"
         );
         assert_eq!(restarted.step(), BftStep::Prevote);
-        assert_eq!(
-            std::fs::metadata(&wal_path).expect("wal metadata").len(),
-            (WAL_MAGIC.len() + WAL_RECORD_LEN) as u64
-        );
+        assert_eq!(wal_len(&wal_path), len_after_prevote);
 
         // Precommit at (1, 0) was NOT previously signed, so liveness permits signing Precommit(nil).
         let prevote_timeout_out = restarted.on_timeout().expect("prevote timeout");
@@ -227,117 +244,238 @@ fn wal_persists_signed_votes_and_blocks_double_signing_across_crash_restart() {
             }
             other => panic!("expected Precommit(nil), got {other:?}"),
         }
-        assert_eq!(
-            std::fs::metadata(&wal_path).expect("wal metadata").len(),
-            (WAL_MAGIC.len() + 2 * WAL_RECORD_LEN) as u64
-        );
+        assert!(wal_len(&wal_path) > len_after_prevote);
     }
 
     // 4. Directly verify WAL recovery returns both signed records accurately.
-    let (_wal, recovered) = ConsensusWal::open_or_create(&wal_path).expect("reopen WAL");
+    let (_wal, recovered) =
+        ConsensusWal::open_or_create(&wal_path, chain_id, honest_addr).expect("reopen WAL");
     assert_eq!(recovered.len(), 2);
-    assert_eq!(recovered.get(&(1, 0, VoteType::Prevote)), Some(&Some(hash_a)));
-    assert_eq!(recovered.get(&(1, 0, VoteType::Precommit)), Some(&None));
+    assert_eq!(recovered[0], WalRecord::SignedVote(prevote_a));
+    match &recovered[1] {
+        WalRecord::SignedVote(v) => {
+            assert_eq!((v.height, v.round, v.vote_type, v.block_hash), (1, 0, VoteType::Precommit, None));
+        }
+        other => panic!("expected recorded precommit, got {other:?}"),
+    }
 }
 
-#[test]
-fn corrupted_or_truncated_wal_fails_closed_on_startup() {
-    let tmp = tempdir().expect("create tempdir");
-    let valid_wal_path = tmp.path().join("valid.wal");
-
+/// Writes a WAL with two real signed votes and returns `(bytes, chain_id, validator, kp)`.
+fn two_vote_wal(dir: &std::path::Path) -> (Vec<u8>, u64, Address, KeyPair) {
+    let kp = deterministic_keypair(0x31);
+    let validator = Address::from_public_key(kp.public_key());
+    let chain_id = Network::Devnet.chain_id();
+    let path = dir.join("valid.wal");
     let sample_hash = raw_sha384(b"eleva-block-height-1-round-0");
     {
         let (mut wal, initial) =
-            ConsensusWal::open_or_create(&valid_wal_path).expect("create WAL");
+            ConsensusWal::open_or_create(&path, chain_id, validator).expect("create WAL");
         assert!(initial.is_empty());
-        wal.append_signed_vote(1, 0, VoteType::Prevote, Some(sample_hash))
-            .expect("append prevote");
-        wal.append_signed_vote(1, 0, VoteType::Precommit, None)
-            .expect("append precommit");
+        let pv = Vote::sign_new(chain_id, 1, 0, VoteType::Prevote, Some(sample_hash), &kp)
+            .expect("sign prevote");
+        let pc = Vote::sign_new(chain_id, 1, 0, VoteType::Precommit, None, &kp)
+            .expect("sign precommit");
+        wal.append_signed_vote(&pv).expect("append prevote");
+        wal.append_signed_vote(&pc).expect("append precommit");
     }
+    (std::fs::read(&path).expect("read WAL"), chain_id, validator, kp)
+}
 
-    let valid_bytes = std::fs::read(&valid_wal_path).expect("read valid WAL bytes");
-    assert_eq!(valid_bytes.len(), WAL_MAGIC.len() + 2 * WAL_RECORD_LEN);
+#[test]
+fn corrupted_wal_fails_closed_but_torn_tail_is_truncated() {
+    let tmp = tempdir().expect("create tempdir");
+    let (valid_bytes, chain_id, validator, _kp) = two_vote_wal(tmp.path());
+    let first_frame_len = {
+        let len = u32::from_le_bytes(valid_bytes[WAL_HEADER_LEN..WAL_HEADER_LEN + 4].try_into().unwrap());
+        8 + len as usize + 48
+    };
+    let open = |name: &str, bytes: &[u8]| {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, bytes).expect("write WAL variant");
+        (ConsensusWal::open_or_create(&p, chain_id, validator), p)
+    };
 
-    // 1. Flip 1 bit in record payload -> CorruptedWal!
+    // 1. Flip 1 bit in the first record's payload (mid-file) -> CorruptedWal.
     let mut flipped_payload = valid_bytes.clone();
-    flipped_payload[WAL_MAGIC.len() + 4] ^= 0x01;
-    let payload_path = tmp.path().join("flipped_payload.wal");
-    std::fs::write(&payload_path, &flipped_payload).expect("write flipped payload WAL");
+    flipped_payload[WAL_HEADER_LEN + 20] ^= 0x01;
+    let (res, payload_path) = open("flipped_payload.wal", &flipped_payload);
     assert!(
-        matches!(
-            ConsensusWal::open_or_create(&payload_path),
-            Err(ConsensusError::CorruptedWal(_))
-        ),
+        matches!(res, Err(ConsensusError::CorruptedWal(_))),
         "1-bit payload flip must fail closed with CorruptedWal"
     );
 
-    // Also verify TendermintEngine::initialize_or_load_with_wal fails closed on corrupted WAL!
+    // TendermintEngine startup must also fail closed on mid-file corruption.
     let (kps, validators) = canonical_four_validators();
     let genesis_cfg = basic_genesis_config(Address::from_public_key(kps[0].public_key()));
+    let engine_kp = deterministic_keypair(0x31);
+    let mut infos: Vec<ValidatorInfo> = validators.validators().to_vec();
+    infos.push(ValidatorInfo::new(engine_kp.public_key().clone(), 1).expect("vinfo"));
+    let validators5 = ValidatorSet::new(infos).expect("vset");
     let store = RedbLedgerStore::open_or_create(tmp.path().join("fail_closed.redb"))
         .expect("open redb");
     let engine_res = TendermintEngine::initialize_or_load_with_wal(
         store,
         &genesis_cfg,
-        validators,
-        kps[0].clone(),
+        validators5.clone(),
+        engine_kp.clone(),
         &payload_path,
     );
     assert!(
         matches!(engine_res, Err(ConsensusError::CorruptedWal(_))),
-        "TendermintEngine startup must fail closed when WAL is corrupted"
+        "TendermintEngine startup must fail closed when WAL is corrupted mid-file"
     );
 
-    // 2. Flip 1 bit in SHA-384 checksum -> CorruptedWal!
+    // 2. Flip 1 bit in the checksum of the complete final record -> still CorruptedWal
+    //    (a complete record with a bad checksum is corruption, not a torn write).
     let mut flipped_checksum = valid_bytes.clone();
     let last_idx = flipped_checksum.len() - 1;
     flipped_checksum[last_idx] ^= 0x80;
-    let checksum_path = tmp.path().join("flipped_checksum.wal");
-    std::fs::write(&checksum_path, &flipped_checksum).expect("write flipped checksum WAL");
+    let (res, _) = open("flipped_checksum.wal", &flipped_checksum);
     assert!(
-        matches!(
-            ConsensusWal::open_or_create(&checksum_path),
-            Err(ConsensusError::CorruptedWal(_))
-        ),
+        matches!(res, Err(ConsensusError::CorruptedWal(_))),
         "1-bit checksum flip must fail closed with CorruptedWal"
     );
 
-    // 3. Truncate mid-record (partial trailing write) -> CorruptedWal!
-    let truncated_path = tmp.path().join("truncated_record.wal");
-    std::fs::write(&truncated_path, &valid_bytes[..valid_bytes.len() - 17])
-        .expect("write truncated WAL");
-    assert!(
-        matches!(
-            ConsensusWal::open_or_create(&truncated_path),
-            Err(ConsensusError::CorruptedWal(_))
-        ),
-        "mid-record truncation must fail closed with CorruptedWal"
+    // 3. Truncate mid-record (partial trailing write from a crash during append): the partial
+    //    record was never fsynced and therefore never broadcast -> truncated with a report and
+    //    the complete first record is recovered. (Previously this failed startup.)
+    let torn = &valid_bytes[..valid_bytes.len() - 17];
+    let (res, torn_path) = open("truncated_record.wal", torn);
+    let (wal, records) = res.expect("torn tail must be truncated, not fail startup");
+    assert_eq!(records.len(), 1, "only the complete record survives");
+    assert!(matches!(&records[0], WalRecord::SignedVote(v) if v.vote_type == VoteType::Prevote));
+    assert_eq!(
+        wal.truncated_tail_bytes(),
+        (torn.len() - WAL_HEADER_LEN - first_frame_len) as u64
     );
+    drop(wal);
+    assert_eq!(
+        wal_len(&torn_path),
+        (WAL_HEADER_LEN + first_frame_len) as u64,
+        "torn tail is removed from disk"
+    );
+    let (wal, records) = ConsensusWal::open_or_create(&torn_path, chain_id, validator)
+        .expect("reopen after truncation");
+    assert_eq!((records.len(), wal.truncated_tail_bytes()), (1, 0));
+    drop(wal);
 
-    // 4. Corrupt magic header -> CorruptedWal!
+    // The engine starts on a torn WAL and reports the truncation.
+    let store = RedbLedgerStore::open_or_create(tmp.path().join("torn_engine.redb"))
+        .expect("open redb");
+    let torn_engine_path = tmp.path().join("torn_engine.wal");
+    std::fs::write(&torn_engine_path, torn).expect("write torn WAL");
+    let engine = TendermintEngine::initialize_or_load_with_wal(
+        store,
+        &genesis_cfg,
+        validators5,
+        engine_kp,
+        &torn_engine_path,
+    )
+    .expect("engine starts after truncating a torn tail");
+    assert!(engine.wal_truncated_tail_bytes() > 0);
+    drop(engine);
+
+    // 3b. A partial frame header and a zero-filled tail are torn writes too.
+    let mut short_header_tail = valid_bytes[..WAL_HEADER_LEN + first_frame_len].to_vec();
+    short_header_tail.extend_from_slice(&[0x10, 0x20, 0x30]);
+    let (res, _) = open("short_frame_header.wal", &short_header_tail);
+    assert_eq!(res.expect("partial frame header").1.len(), 1);
+    let mut zero_tail = valid_bytes[..WAL_HEADER_LEN + first_frame_len].to_vec();
+    zero_tail.extend_from_slice(&[0u8; 300]);
+    let (res, _) = open("zero_tail.wal", &zero_tail);
+    assert_eq!(res.expect("zero-filled tail").1.len(), 1);
+
+    // 3c. An inconsistent length field followed by data is corruption, not a torn write.
+    let mut bad_len = valid_bytes.clone();
+    bad_len[WAL_HEADER_LEN] ^= 0x01;
+    let (res, _) = open("bad_len.wal", &bad_len);
+    assert!(matches!(res, Err(ConsensusError::CorruptedWal(_))));
+
+    // 4. Corrupt magic header -> CorruptedWal.
     let mut bad_magic = valid_bytes.clone();
     bad_magic[0] ^= 0xFF;
-    let magic_path = tmp.path().join("bad_magic.wal");
-    std::fs::write(&magic_path, &bad_magic).expect("write bad magic WAL");
+    let (res, _) = open("bad_magic.wal", &bad_magic);
     assert!(
-        matches!(
-            ConsensusWal::open_or_create(&magic_path),
-            Err(ConsensusError::CorruptedWal(_))
-        ),
+        matches!(res, Err(ConsensusError::CorruptedWal(_))),
         "invalid magic header must fail closed with CorruptedWal"
     );
 
-    // 5. Truncated header (< 12 bytes, non-empty) -> CorruptedWal!
-    let short_header_path = tmp.path().join("short_header.wal");
-    std::fs::write(&short_header_path, &valid_bytes[..7]).expect("write short header WAL");
+    // 5. Truncated header (< header length, non-empty) -> CorruptedWal.
+    let (res, _) = open("short_header.wal", &valid_bytes[..7]);
     assert!(
-        matches!(
-            ConsensusWal::open_or_create(&short_header_path),
-            Err(ConsensusError::CorruptedWal(_))
-        ),
+        matches!(res, Err(ConsensusError::CorruptedWal(_))),
         "truncated header must fail closed with CorruptedWal"
     );
+    let (res, _) = open("short_header2.wal", &valid_bytes[..WAL_HEADER_LEN - 1]);
+    assert!(matches!(res, Err(ConsensusError::CorruptedWal(_))));
+
+    // 6. Header checksum flip -> CorruptedWal.
+    let mut bad_header = valid_bytes.clone();
+    bad_header[15] ^= 0x01;
+    let (res, _) = open("bad_header.wal", &bad_header);
+    assert!(matches!(res, Err(ConsensusError::CorruptedWal(_))));
+
+    // 7. A legacy v1 WAL is rejected with a clear format error instead of being misread.
+    let mut v1 = WAL_MAGIC_V1.to_vec();
+    v1.extend_from_slice(&[0u8; 110]);
+    let (res, _) = open("legacy_v1.wal", &v1);
+    assert!(
+        matches!(res, Err(ConsensusError::UnsupportedWalFormat(ref msg)) if msg.contains("v1")),
+        "v1 WAL must fail with UnsupportedWalFormat"
+    );
+}
+
+#[test]
+fn wal_is_exclusively_locked_and_bound_to_chain_and_validator() {
+    let tmp = tempdir().expect("tempdir");
+    let path = tmp.path().join("node").join("bft.wal");
+    let kp = deterministic_keypair(0x41);
+    let other = Address::from_public_key(deterministic_keypair(0x42).public_key());
+    let validator = Address::from_public_key(kp.public_key());
+    let chain_id = Network::Devnet.chain_id();
+
+    let (wal, _) = ConsensusWal::open_or_create(&path, chain_id, validator).expect("create");
+    // A second process (here: a second handle) cannot open the same WAL concurrently.
+    assert!(matches!(
+        ConsensusWal::open_or_create(&path, chain_id, validator),
+        Err(ConsensusError::WalLocked(_))
+    ));
+    drop(wal);
+
+    // The header binds the WAL to one chain and one validator key.
+    assert!(matches!(
+        ConsensusWal::open_or_create(&path, chain_id + 1, validator),
+        Err(ConsensusError::WalBindingMismatch(_))
+    ));
+    assert!(matches!(
+        ConsensusWal::open_or_create(&path, chain_id, other),
+        Err(ConsensusError::WalBindingMismatch(_))
+    ));
+    let (_wal, records) =
+        ConsensusWal::open_or_create(&path, chain_id, validator).expect("reopen after unlock");
+    assert!(records.is_empty());
+
+    // Two engines cannot share one WAL (one data directory) at the same time.
+    let (kps, validators) = canonical_four_validators();
+    let genesis_cfg = basic_genesis_config(Address::from_public_key(kps[0].public_key()));
+    let wal_path = tmp.path().join("shared").join("bft.wal");
+    let first = TendermintEngine::initialize_or_load_with_wal(
+        RedbLedgerStore::open_or_create(tmp.path().join("a.redb")).expect("redb a"),
+        &genesis_cfg,
+        validators.clone(),
+        kps[0].clone(),
+        &wal_path,
+    )
+    .expect("first engine");
+    let second = TendermintEngine::initialize_or_load_with_wal(
+        RedbLedgerStore::open_or_create(tmp.path().join("b.redb")).expect("redb b"),
+        &genesis_cfg,
+        validators,
+        kps[0].clone(),
+        &wal_path,
+    );
+    assert!(matches!(second, Err(ConsensusError::WalLocked(_))));
+    drop(first);
 }
 
 #[test]
