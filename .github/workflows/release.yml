@@ -78,7 +78,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            bundles: deb
+          - os: windows-latest
+            bundles: msi,nsis
+          - os: macos-latest
+            bundles: dmg
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -104,36 +110,80 @@ jobs:
         working-directory: apps/wallet
         run: npm ci
 
-      - name: Build Tauri v2 wallet bundle
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: apps/wallet
-          tagName: ${{ github.ref_name }}
-          releaseName: "Project Eleva ${{ github.ref_name }} (Experimental Testnet)"
-          releaseBody: |
-            Experimental post-quantum Layer 1 release (NIST FIPS 204 ML-DSA-87 + SHA-384).
-            **Not production-ready. Experimental testnet software only — zero real-money value.**
-          releaseDraft: true
-          prerelease: true
+      - name: Build Tauri v2 desktop wallet installers
+        working-directory: apps/wallet
+        run: npm run tauri -- build --bundles ${{ matrix.bundles }}
 
-  publish-node-artifacts:
-    name: Attach Node Binaries to GitHub Release
-    needs: [build-node-binaries]
-    if: startsWith(github.ref, 'refs/tags/v')
+      - name: Collect installers & SHA-384 checksums (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p wallet-dist
+          find apps/wallet/src-tauri/target/release/bundle -type f \( -name "*.deb" -o -name "*.dmg" \) -exec cp {} wallet-dist/ \;
+          cd wallet-dist
+          for f in *; do
+            if [ -f "$f" ]; then
+              sha384sum "$f" > "${f}.sha384"
+            fi
+          done
+          ls -la
+
+      - name: Collect installers & SHA-384 checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path wallet-dist | Out-Null
+          Get-ChildItem -Path apps\wallet\src-tauri\target\release\bundle -Recurse -File |
+            Where-Object { $_.Extension -in '.msi', '.exe' } |
+            ForEach-Object {
+              Copy-Item $_.FullName -Destination wallet-dist\
+              $dest = Join-Path wallet-dist $_.Name
+              $hash = (Get-FileHash -Algorithm SHA384 $dest).Hash.ToLower()
+              "$hash  $($_.Name)" | Out-File -Encoding ascii "$dest.sha384"
+            }
+          Get-ChildItem wallet-dist
+
+      - name: Upload desktop wallet assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallet-${{ matrix.os }}
+          path: wallet-dist/*
+          if-no-files-found: warn
+
+  publish-release:
+    name: Publish Unified GitHub Prerelease
+    needs: [build-node-binaries, build-desktop-wallet]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-node-binaries.result == 'success'
     runs-on: ubuntu-latest
     steps:
-      - name: Download all node artifacts
+      - name: Download all node & wallet artifacts
         uses: actions/download-artifact@v4
         with:
-          path: artifacts
-          pattern: node-*
+          path: release-assets
           merge-multiple: true
 
-      - name: Upload to GitHub Release
+      - name: List release assets
+        run: ls -la release-assets
+
+      - name: Publish GitHub Prerelease
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          name: "Project Eleva ${{ github.ref_name }} (Experimental Post-Quantum Testnet)"
           prerelease: true
-          files: artifacts/*
+          draft: false
+          body: |
+            ## Project Eleva `${{ github.ref_name }}` — Experimental Post-Quantum L1 Testnet
+
+            > **Experimental Research Notice**: Project Eleva is open-source experimental software for local development and testnet research. It has **not** undergone an external third-party security audit, is **not** production-ready, and carries **no real-money value**. Desktop installers are currently unsigned and may trigger OS "Unknown Publisher" warnings.
+
+            ### Highlights
+            - **NIST FIPS 204 ML-DSA-87** primary signatures + **NIST FIPS 205 SLH-DSA** (`SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s`) active by default
+            - **Native Hybrid Quantum Vaults** (`ML-DSA-87 + SLH-DSA` dual-signature + block-height timelock) & protocol-enforced anti-rugpull `VestingSchedule` locks
+            - **Tendermint BFT** with durable `BLOCK_QCS`, crash-safe fsynced `bft.wal`, on-chain PoS staking/delegation/20% equivocation slashing, and `--epoch-length` dynamic validator rotation
+            - **ACID `redb 5.0.1` storage** with SHA-384 self-verifying fast-sync snapshots (`elevad snapshot-export` / `snapshot-restore`)
+            - **`libp2p 0.57.1` P2P** (QUIC + TCP/Noise, Gossipsub, Kademlia DHT & automatic 3-strike peer banning)
+            - **Tauri v2 Desktop Wallet** (Rust-only `Zeroizing` key isolation, Argon2id 64 MiB + AES-256-GCM vault & Rust-enforced idle auto-lock)
+
+            ### Verification
+            Every archive and installer includes a matching `.sha384` checksum file. Verify locally with `sha384sum -c <file>.sha384` (Linux/macOS) or `Get-FileHash -Algorithm SHA384 <file>` (PowerShell).
+          files: release-assets/*
