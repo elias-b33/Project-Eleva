@@ -90,6 +90,7 @@ Strict acyclic dependency layering prevents circular imports and isolates crypto
   1. Prefer **QUIC (`libp2p-quic`)** over TLS 1.3 with hybrid post-quantum key exchange (`X25519MLKEM768`) where provided by the `rustls` crypto provider.
   2. **Zero Trust in Transport Authentication**: The blockchain ledger and consensus engine **never** trust a libp2p `PeerId` for authorization. Every transaction, block header, and Tendermint vote carries its own **ML-DSA-87** signature verified independently against on-chain public keys / addresses.
   3. **Migration Path**: Adopt upstream `libp2p-identity` ML-DSA support and hybrid PQ-Noise (`clatter` / upstream libp2p PQ-Noise) once standardized.
+  4. **Hybrid PQ tunnel (experimental, sessions only)**: `elevad testnet` establishes `ML-KEM-1024 + X25519 + ML-DSA-87` sessions with its peers over `/eleva/v1/pq/1.0.0`, but gossip, consensus and block sync are not routed through them, so the harvest-now-decrypt-later exposure above still applies to all protocol traffic.
 
 ---
 

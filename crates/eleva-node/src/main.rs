@@ -11,8 +11,8 @@ use eleva_crypto::{
 };
 use eleva_mempool::{Mempool, MempoolConfig};
 use eleva_network::{
-    Multiaddr, P2P_IDENTITY_FILENAME, P2pConfig, P2pEvent, PeerId, SyncRequest, SyncResponse,
-    build_blocks_response, load_or_create_identity, spawn_p2p_prioritized,
+    MessageAcceptance, Multiaddr, P2P_IDENTITY_FILENAME, P2pConfig, P2pEvent, PeerId, SyncRequest,
+    SyncResponse, build_blocks_response, load_or_create_identity, spawn_p2p_prioritized,
 };
 use eleva_node::gossip::{consensus_gossip_acceptance, ingest_gossip_transaction};
 use eleva_node::round_timer::{DriverAction, RoundDriver, TimeoutConfig};
@@ -26,7 +26,7 @@ use eleva_node::{
     ElevaNode, GENESIS_FILENAME, LEDGER_DB_FILENAME, NodeConfig, current_unix_ms,
 };
 use eleva_rpc::{FaucetConfig, RpcConfig, RpcService, serve_with_shutdown};
-use eleva_storage::{LedgerStore, RedbLedgerStore};
+use eleva_storage::{LedgerStore, RedbLedgerStore, StateSnapshot};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -216,6 +216,23 @@ enum Command {
         faucet_drip_elv: String,
         #[arg(long, default_value_t = 60)]
         faucet_cooldown_secs: u64,
+        /// Optional epoch length (in blocks) for dynamic on-chain PoS validator set rotation.
+        #[arg(long)]
+        epoch_length: Option<u64>,
+    },
+    /// Export a verifiable SHA-384 fast-sync state snapshot from a persistent node directory.
+    SnapshotExport {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify and restore a fast-sync state snapshot into a fresh persistent node directory.
+    SnapshotRestore {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        snapshot: PathBuf,
     },
 }
 
@@ -561,6 +578,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             block_time_ms,
             faucet_drip_elv,
             faucet_cooldown_secs,
+            epoch_length,
         } => {
             init_tracing();
             let listen_addr: Multiaddr = p2p_listen.parse()?;
@@ -635,8 +653,34 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 block_time_ms,
                 faucet_drip_elv,
                 faucet_cooldown_secs,
+                epoch_length,
             )
             .await
+        }
+        Command::SnapshotExport { data_dir, out } => {
+            let db_path = data_dir.join(LEDGER_DB_FILENAME);
+            let store = RedbLedgerStore::open_existing(&db_path)?;
+            let _meta = store.verify_integrity(None)?;
+            let snapshot = StateSnapshot::export(&store)?;
+            snapshot.save_to_file(&out)?;
+            println!("Exported verified Project Eleva state snapshot to {}", out.display());
+            println!("  height          : {}", snapshot.meta.tip_height);
+            println!("  state_root      : {}", snapshot.state_root);
+            println!("  snapshot_digest : {}", snapshot.snapshot_digest);
+            Ok(())
+        }
+        Command::SnapshotRestore { data_dir, snapshot } => {
+            std::fs::create_dir_all(&data_dir)?;
+            let db_path = data_dir.join(LEDGER_DB_FILENAME);
+            let loaded = StateSnapshot::load_from_file(&snapshot)?;
+            loaded.verify()?;
+            let store = RedbLedgerStore::open_or_create(&db_path)?;
+            let meta = loaded.restore_into(&store)?;
+            println!("Restored verified state snapshot into {}", db_path.display());
+            println!("  height          : {}", meta.tip_height);
+            println!("  tip_hash        : {}", meta.tip_hash);
+            println!("  state_root      : {}", loaded.state_root);
+            Ok(())
         }
     }
 }
@@ -725,6 +769,7 @@ async fn run_testnet_validator(
     block_time_ms: u64,
     faucet_drip_elv: String,
     faucet_cooldown_secs: u64,
+    epoch_length: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let TestnetKeys {
         genesis,
@@ -753,7 +798,7 @@ async fn run_testnet_validator(
         Arc::clone(&store),
         &genesis,
         validators,
-        local_kp,
+        local_kp.clone(),
         &wal_path,
     )?;
     if engine.wal_truncated_tail_bytes() > 0 {
@@ -773,6 +818,9 @@ async fn run_testnet_validator(
             "restored Tendermint lock/vote state from the BFT WAL"
         );
     }
+    // EXPERIMENTAL: epoch rotation reads the persisted staking state, which no transaction type
+    // can populate yet (the only transaction type is `Transfer`).
+    engine.set_epoch_length(epoch_length);
 
     let mut mp_cfg = MempoolConfig::new(Network::Testnet.chain_id());
     mp_cfg.min_tx_fee = DEFAULT_MIN_TX_FEE;
@@ -801,7 +849,9 @@ async fn run_testnet_validator(
         Network::Testnet.chain_id(),
         vec![listen_addr],
         boot_addrs,
-    );
+    )
+    // The PQ tunnel handshake authenticates with the validator's ML-DSA-87 key.
+    .with_pq_identity_keypair(local_kp);
     p2p_cfg.identity = Some(load_or_create_identity(&data_dir.join(P2P_IDENTITY_FILENAME))?);
     p2p_cfg.application_validation = true;
     p2p_cfg.reserved_peers = reserved_peers;
@@ -818,6 +868,7 @@ async fn run_testnet_validator(
         println!("  NOTICE: EXPERIMENTAL TESTNET ONLY — ZERO real value");
     }
     println!("  Consensus        : Tendermint BFT (quorum >= {}/{validator_count} ML-DSA-87 QCs)", engine.validators().quorum_threshold());
+    println!("  PQ Transport     : Hybrid ML-KEM-1024 + X25519 + ML-DSA-87 (/eleva/v1/pq/1.0.0)");
     println!("  Validator addr   : {}", engine.local_address().to_bech32m(Network::Testnet)?);
     println!("  Local PeerId     : {}", p2p.local_peer_id());
     println!("  Tip height       : {} ({})", st.tip_height, st.tip_hash);
@@ -844,7 +895,17 @@ async fn run_testnet_validator(
                 Some(ev) = tx_events.recv() => {
                     if let P2pEvent::GossipTransaction { from, tx, message_id } = ev {
                         let acceptance = ingest_gossip_transaction(&tx_store, &tx_mempool, tx).await;
+                        let provably_invalid = matches!(acceptance, MessageAcceptance::Reject);
                         let _ = tx_p2p.report_tx_validation(message_id, from, acceptance);
+                        if provably_invalid {
+                            // Invalid signatures / malformed transactions also count as a
+                            // misbehavior strike (banned at the connection layer after
+                            // `DEFAULT_MAX_PEER_STRIKES`); nonce, balance and capacity failures
+                            // are `Ignore`d and never strike.
+                            let _ = tx_p2p
+                                .report_peer_misbehavior(from, "invalid gossip tx".to_string())
+                                .await;
+                        }
                     }
                 }
                 _ = tx_shutdown_rx.changed() => {
@@ -893,8 +954,18 @@ async fn run_testnet_validator(
                             info!("libp2p listening on {addr}");
                         }
                         P2pEvent::PeerConnected(peer) => {
-                            info!(%peer, active_peers = bft_p2p.connected_peers_count(), "peer connected");
+                            info!(
+                                %peer,
+                                active_peers = bft_p2p.connected_peers_count(),
+                                pq_sessions = bft_p2p.pq_session_count(),
+                                "peer connected"
+                            );
                             connected.insert(peer);
+                            // One side (lower PeerId) initiates the PQ tunnel handshake. The
+                            // session is established but gossip, consensus and sync do not use it.
+                            if bft_p2p.local_peer_id() < peer {
+                                let _ = bft_p2p.establish_pq_session(peer).await;
+                            }
                             let _ = bft_p2p.request_sync(peer, SyncRequest::GetStatus).await;
                         }
                         P2pEvent::PeerDisconnected(peer) => {
@@ -904,6 +975,14 @@ async fn run_testnet_validator(
                             if let Some((p, req)) = block_sync.on_peer_disconnected(&peer, local_tip, Instant::now()) {
                                 let _ = bft_p2p.request_sync(p, req).await;
                             }
+                        }
+                        P2pEvent::PeerBanned { peer, reason } => {
+                            warn!(
+                                %peer,
+                                %reason,
+                                banned_peers = bft_p2p.banned_peers_count(),
+                                "peer banned for misbehavior"
+                            );
                         }
                         P2pEvent::GossipTransaction { .. } => {
                             // Transaction gossip is delivered on the separate transaction queue.
@@ -927,6 +1006,7 @@ async fn run_testnet_validator(
                                 local_height,
                                 step.as_ref().map(|_| ()),
                             );
+                            let provably_invalid = matches!(acceptance, MessageAcceptance::Reject);
                             let _ = bft_p2p.report_validation(message_id, from, acceptance).await;
                             match step {
                                 Ok(step_res) => {
@@ -956,7 +1036,15 @@ async fn run_testnet_validator(
                                     }
                                 }
                                 Err(err) => {
-                                    warn!("rejected inbound consensus message: {err}");
+                                    warn!(%from, "rejected inbound consensus message: {err}");
+                                    // Strike only provably invalid content (the gossip `Reject`
+                                    // verdict). Stale, future-height and state-dependent failures
+                                    // are `Ignore`d so honest peers are never banned for them.
+                                    if provably_invalid {
+                                        let _ = bft_p2p
+                                            .report_peer_misbehavior(from, format!("invalid consensus msg: {err}"))
+                                            .await;
+                                    }
                                 }
                             }
                         }

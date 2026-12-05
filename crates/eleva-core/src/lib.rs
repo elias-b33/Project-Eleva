@@ -6,6 +6,7 @@ pub mod constants;
 pub mod error;
 pub mod execution;
 pub mod genesis;
+pub mod offline;
 pub mod staking;
 pub mod state;
 pub mod transaction;
@@ -22,6 +23,12 @@ pub use constants::{
 pub use error::CoreError;
 pub use execution::{ChainConfig, produce_block, validate_and_apply_block};
 pub use genesis::{GenesisAllocation, GenesisConfig};
+pub use offline::{
+    SIGNED_TX_FORMAT, SignedBroadcastPackage, UNSIGNED_TX_FORMAT, UNSIGNED_VAULT_FORMAT,
+    UnsignedSigningPackage, UnsignedVaultAirGapPackage, VAULT_PARTIAL_SIG_FORMAT,
+    VaultPartialSignature, VaultSignerRole, WATCH_ONLY_FORMAT, WatchOnlyAccount,
+    combine_vault_offline_signatures, format_sas_fingerprint,
+};
 pub use staking::{
     DEFAULT_EQUIVOCATION_SLASH_BPS, DEFAULT_MIN_VALIDATOR_STAKE, DEFAULT_UNBONDING_BLOCKS,
     MAX_SLASH_BPS, StakingConfig, StakingState, TAG_STAKING_EVIDENCE_LEAF, TAG_STAKING_UNBOND_LEAF,

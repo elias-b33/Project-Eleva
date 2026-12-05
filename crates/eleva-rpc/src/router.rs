@@ -1,11 +1,11 @@
 use crate::dto::{
     AccountDto, BlockDetailDto, BlockSummaryDto, FaucetRequest, FaucetResponse, HealthDto,
-    JsonRpcRequest, JsonRpcResponse, MempoolDto, NetworkStatusDto, SubmitTxRequest,
-    SubmitTxResponse, TransactionDto,
+    HybridVaultDto, JsonRpcRequest, JsonRpcResponse, MempoolDto, NetworkStatusDto,
+    StakingOverviewDto, SubmitTxRequest, SubmitTxResponse, TransactionDto, VestingDto,
 };
 use crate::error::{JSONRPC_INVALID_REQUEST, JSONRPC_PARSE_ERROR, RpcError};
 use crate::limits::{ClientKey, DEFAULT_MAX_TRACKED_CLIENTS, KeyedRateLimiter};
-use crate::service::{DEFAULT_ACCOUNT_TX_LIMIT, RpcService};
+use crate::service::{DEFAULT_ACCOUNT_TX_LIMIT, MAX_PAGE_LIMIT, RpcService};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
@@ -378,6 +378,13 @@ struct AccountQuery {
     offset: Option<usize>,
 }
 
+/// `limit`/`offset` page for the vault and staking listings.
+#[derive(Debug, Deserialize)]
+struct PageQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
 /// Builds the Axum 0.8 router exposing Project Eleva's REST API, JSON-RPC 2.0 endpoint,
 /// devnet/testnet faucet, and live WebSocket event stream, with default hardening settings.
 pub fn build_router(service: RpcService) -> Router {
@@ -416,6 +423,10 @@ pub fn build_router_with_config(service: RpcService, config: &RpcServerConfig) -
         .route("/api/v1/txs/recent", get(get_recent_txs))
         .route("/api/v1/txs/{txid}", get(get_tx_by_id))
         .route("/api/v1/address/{address}", get(get_account))
+        .route("/api/v1/vesting/{address}", get(get_vesting))
+        .route("/api/v1/vaults", get(get_vaults))
+        .route("/api/v1/vaults/{id}", get(get_vault_by_id))
+        .route("/api/v1/staking", get(get_staking))
         .route("/api/v1/mempool", get(get_mempool))
         .route("/api/v1/tx/submit", post(post_submit_tx))
         .route("/api/v1/faucet", post(post_faucet))
@@ -751,6 +762,46 @@ async fn post_dev_seal(
     Ok(Json(res))
 }
 
+async fn get_vesting(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> Result<Json<VestingDto>, RpcError> {
+    let service = state.service.clone();
+    let dto = run_blocking(&state, move || service.vesting_by_address(&address)).await?;
+    Ok(Json(dto))
+}
+
+async fn get_vaults(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Vec<HybridVaultDto>>, RpcError> {
+    let limit = query.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    let offset = query.offset.unwrap_or(0);
+    let service = state.service.clone();
+    let dto = run_blocking(&state, move || service.list_vaults(limit, offset)).await?;
+    Ok(Json(dto))
+}
+
+async fn get_vault_by_id(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<HybridVaultDto>, RpcError> {
+    let service = state.service.clone();
+    let dto = run_blocking(&state, move || service.vault_by_id(&id)).await?;
+    Ok(Json(dto))
+}
+
+async fn get_staking(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<StakingOverviewDto>, RpcError> {
+    let limit = query.limit.unwrap_or(MAX_PAGE_LIMIT);
+    let offset = query.offset.unwrap_or(0);
+    let service = state.service.clone();
+    let dto = run_blocking(&state, move || service.staking_overview(limit, offset)).await?;
+    Ok(Json(dto))
+}
+
 async fn post_jsonrpc(
     State(state): State<AppState>,
     Extension(ident): Extension<ClientIdentity>,
@@ -829,6 +880,24 @@ fn dispatch_jsonrpc(
             let limit = extract_object_usize(params, "limit")?.unwrap_or(DEFAULT_ACCOUNT_TX_LIMIT);
             let offset = extract_object_usize(params, "offset")?.unwrap_or(0);
             to_json(service.account_page(&addr, limit, offset)?)
+        }
+        "eleva_getVesting" => {
+            let addr = extract_string_param(params, &["address"])?;
+            to_json(service.vesting_by_address(&addr)?)
+        }
+        "eleva_getVaults" => {
+            let limit = extract_object_usize(params, "limit")?.unwrap_or(DEFAULT_LIST_LIMIT);
+            let offset = extract_object_usize(params, "offset")?.unwrap_or(0);
+            to_json(service.list_vaults(limit, offset)?)
+        }
+        "eleva_getVault" => {
+            let id = extract_string_param(params, &["vault_id", "id"])?;
+            to_json(service.vault_by_id(&id)?)
+        }
+        "eleva_getStaking" => {
+            let limit = extract_object_usize(params, "limit")?.unwrap_or(MAX_PAGE_LIMIT);
+            let offset = extract_object_usize(params, "offset")?.unwrap_or(0);
+            to_json(service.staking_overview(limit, offset)?)
         }
         "eleva_getMempool" => {
             let limit =

@@ -26,30 +26,53 @@
 //! (loopback exempt), and at most [`P2pConfig::max_peers`] non-reserved peers. Reserved peers
 //! ([`P2pConfig::reserved_peers`] plus every bootnode) are always admitted and do not count
 //! against `max_peers`, so connection floods cannot crowd validators out.
+//!
+//! # Strike-based banning
+//!
+//! Independently of gossipsub scoring (which only stops *forwarding* a peer's gossip), a peer
+//! that sends an oversized or undecodable gossip frame, an invalid hybrid PQ handshake or frame,
+//! or that the node reports through [`P2pHandle::report_peer_misbehavior`], receives a strike.
+//! At [`P2pConfig::max_peer_strikes`] strikes it is added to the connection-layer `block_list`,
+//! removed from Kademlia and disconnected; [`P2pHandle::unban_peer`] lifts the ban.
+//!
+//! # Discovery and the hybrid PQ tunnel
+//!
+//! Kademlia (`/eleva/v1/kad/<chain_id>`, server mode) learns peer addresses from `identify`; it
+//! does not dial on its own. The `/eleva/v1/pq/1.0.0` request-response protocol establishes
+//! `ML-KEM-1024 + X25519 + ML-DSA-87` sessions on request ([`P2pHandle::establish_pq_session`])
+//! and carries AEAD-encrypted payloads handed to [`P2pHandle::send_pq_encrypted`]. Gossip,
+//! consensus and sync traffic do NOT use this tunnel: they travel over the ordinary libp2p
+//! (Noise / QUIC-TLS) channels.
 
 use crate::behaviour::{ElevaBehaviour, ElevaBehaviourEvent};
 use crate::error::NetworkError;
+use crate::pq_session::PqSessionManager;
 use crate::protocol::{
-    MAX_GOSSIP_MESSAGE_BYTES, SyncRequest, SyncResponse, TOPIC_CONSENSUS, TOPIC_TXS,
+    MAX_GOSSIP_MESSAGE_BYTES, MAX_PQ_HANDSHAKE_FRAME_BYTES, PqTransportRequest,
+    PqTransportResponse, SyncRequest, SyncResponse, TOPIC_CONSENSUS, TOPIC_TXS,
 };
 use eleva_consensus::ConsensusMessage;
 use eleva_core::{CanonicalCodec, Transaction};
+use eleva_crypto::pq_transport::{PqEncryptedFrame, PqHandshakeInit, PqHandshakeResponse};
+use eleva_crypto::{Address, Hash384, KeyPair, SignatureAlgorithm};
 use futures_util::StreamExt;
 use libp2p::core::ConnectedPoint;
 use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageId, TopicHash};
 use libp2p::identify;
 use libp2p::identity::Keypair;
+use libp2p::kad;
 use libp2p::multiaddr::Protocol;
-use libp2p::request_response::{self, OutboundRequestId, ResponseChannel};
-use libp2p::swarm::{ConnectionId, SwarmEvent};
+use libp2p::request_response::{self, InboundFailure, OutboundRequestId, ResponseChannel};
+use libp2p::swarm::{ConnectionId, ListenError, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, trace, warn};
 
 /// Default maximum unique (non-reserved) peers permitted simultaneously.
@@ -58,6 +81,18 @@ pub const DEFAULT_MAX_PEERS: usize = 50;
 /// Default maximum simultaneous inbound connections accepted from a single remote IP address
 /// (loopback addresses and reserved peers are exempt).
 pub const DEFAULT_MAX_INBOUND_PER_IP: usize = 4;
+
+/// Default number of protocol or signature misbehavior strikes before a peer is banned.
+pub const DEFAULT_MAX_PEER_STRIKES: u32 = 3;
+
+/// Capacity of the dedicated hybrid PQ transport broadcast event channel.
+const PQ_EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Anti-DoS cap on queued outbound encrypted PQ frames waiting for per-peer in-order ACKs.
+const MAX_QUEUED_PQ_FRAMES_PER_PEER: usize = 256;
+
+/// Soft cap on disconnected peers retained in the strike table (anti-Sybil memory bound).
+const MAX_TRACKED_STRIKE_PEERS: usize = 4096;
 
 /// Capacity of the priority command channel (consensus broadcasts, sync, control).
 const COMMAND_CHANNEL_CAPACITY: usize = 1024;
@@ -107,11 +142,17 @@ pub struct P2pConfig {
     /// [`P2pHandle::report_validation`] / [`P2pHandle::report_tx_validation`]. If `false`, the
     /// service accepts every message that decodes.
     pub application_validation: bool,
+    /// Misbehavior strikes after which a peer is banned (`block_list`) and disconnected.
+    pub max_peer_strikes: u32,
+    /// Optional `ML-DSA-87` node transport identity keypair for hybrid PQ handshakes.
+    /// When `None`, [`spawn_p2p`] generates a fresh ephemeral `ML-DSA-87` transport keypair.
+    pub pq_identity_keypair: Option<KeyPair>,
 }
 
 impl P2pConfig {
     /// Creates a new configuration for `chain_id` with [`DEFAULT_MAX_PEERS`],
-    /// [`DEFAULT_MAX_INBOUND_PER_IP`], an ephemeral identity and service-level validation only.
+    /// [`DEFAULT_MAX_INBOUND_PER_IP`], [`DEFAULT_MAX_PEER_STRIKES`], an ephemeral identity and
+    /// service-level validation only.
     pub fn new(chain_id: u64, listen_addrs: Vec<Multiaddr>, bootnodes: Vec<Multiaddr>) -> Self {
         Self {
             listen_addrs,
@@ -119,6 +160,18 @@ impl P2pConfig {
             chain_id,
             ..Self::default()
         }
+    }
+
+    /// Overrides the maximum misbehavior strikes permitted before banning a peer.
+    pub const fn with_max_peer_strikes(mut self, max_peer_strikes: u32) -> Self {
+        self.max_peer_strikes = max_peer_strikes;
+        self
+    }
+
+    /// Configures an explicit `ML-DSA-87` node transport identity keypair for hybrid PQ sessions.
+    pub fn with_pq_identity_keypair(mut self, keypair: KeyPair) -> Self {
+        self.pq_identity_keypair = Some(keypair);
+        self
     }
 }
 
@@ -133,6 +186,8 @@ impl Default for P2pConfig {
             reserved_peers: Vec::new(),
             identity: None,
             application_validation: false,
+            max_peer_strikes: DEFAULT_MAX_PEER_STRIKES,
+            pq_identity_keypair: None,
         }
     }
 }
@@ -159,6 +214,18 @@ pub enum P2pCommand {
         source: PeerId,
         acceptance: MessageAcceptance,
     },
+    EstablishPqSession {
+        peer: PeerId,
+    },
+    SendPqEncrypted {
+        peer: PeerId,
+        payload: Vec<u8>,
+    },
+    ReportPeerMisbehavior {
+        peer: PeerId,
+        reason: String,
+    },
+    UnbanPeer(PeerId),
     Shutdown,
 }
 
@@ -168,6 +235,11 @@ pub enum P2pEvent {
     ListeningOn(Multiaddr),
     PeerConnected(PeerId),
     PeerDisconnected(PeerId),
+    /// `peer` reached the strike limit and was banned and disconnected.
+    PeerBanned {
+        peer: PeerId,
+        reason: String,
+    },
     GossipTransaction {
         from: PeerId,
         tx: Transaction,
@@ -198,6 +270,27 @@ pub enum P2pEvent {
     },
 }
 
+/// Hybrid Post-Quantum transport events emitted on the dedicated PQ broadcast channel
+/// (subscribed via [`P2pHandle::pq_events_subscribe`]).
+///
+/// Kept on a dedicated channel alongside [`P2pEvent`] so existing callers matching
+/// [`P2pEvent`] exhaustively retain source compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PqEvent {
+    /// A hybrid `ML-KEM-1024 + X25519 + ML-DSA-87` transport tunnel was established with `peer`.
+    SessionEstablished {
+        peer: PeerId,
+        peer_address: Address,
+        session_id: Hash384,
+    },
+    /// An `AES-256-GCM` authenticated payload was decrypted from `from` over `session_id`.
+    EncryptedMessage {
+        from: PeerId,
+        session_id: Hash384,
+        payload: Vec<u8>,
+    },
+}
+
 /// Separate inbound event queues returned by [`spawn_p2p_prioritized`].
 #[derive(Debug)]
 pub struct P2pEventStreams {
@@ -211,8 +304,14 @@ pub struct P2pEventStreams {
 #[derive(Clone, Debug)]
 pub struct P2pHandle {
     local_peer_id: PeerId,
+    local_pq_address: Address,
     active_peers: Arc<AtomicUsize>,
     gossip_ready_peers: Arc<AtomicUsize>,
+    banned_peers: Arc<AtomicUsize>,
+    kademlia_routing_peers: Arc<AtomicUsize>,
+    denied_connections: Arc<AtomicUsize>,
+    pq_sessions: Arc<AtomicUsize>,
+    pq_event_tx: broadcast::Sender<PqEvent>,
     cmd_tx: mpsc::Sender<P2pCommand>,
     tx_cmd_tx: mpsc::Sender<P2pCommand>,
 }
@@ -224,6 +323,37 @@ impl P2pHandle {
     /// ledger or consensus authorization (all ledger objects carry ML-DSA-87 signatures).
     pub const fn local_peer_id(&self) -> PeerId {
         self.local_peer_id
+    }
+
+    /// Returns the Eleva address derived from this node's `ML-DSA-87` PQ transport identity key.
+    pub const fn local_pq_address(&self) -> Address {
+        self.local_pq_address
+    }
+
+    /// Returns the current number of active established hybrid PQ transport sessions.
+    pub fn pq_session_count(&self) -> usize {
+        self.pq_sessions.load(Ordering::Relaxed)
+    }
+
+    /// Subscribes to hybrid PQ transport events ([`PqEvent::SessionEstablished`] and
+    /// [`PqEvent::EncryptedMessage`]).
+    pub fn pq_events_subscribe(&self) -> broadcast::Receiver<PqEvent> {
+        self.pq_event_tx.subscribe()
+    }
+
+    /// Returns the number of peers currently banned in the Swarm `block_list`.
+    pub fn banned_peers_count(&self) -> usize {
+        self.banned_peers.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of peers currently indexed in the Kademlia DHT routing table.
+    pub fn kademlia_routing_peers_count(&self) -> usize {
+        self.kademlia_routing_peers.load(Ordering::Relaxed)
+    }
+
+    /// Returns the cumulative number of inbound connections actively denied by `block_list`.
+    pub fn denied_connections_count(&self) -> usize {
+        self.denied_connections.load(Ordering::Relaxed)
     }
 
     /// Returns the current number of unique connected peers.
@@ -316,6 +446,43 @@ impl P2pHandle {
         })
     }
 
+    /// Initiates a hybrid `ML-KEM-1024 + X25519 + ML-DSA-87` transport handshake with `peer`
+    /// over `/eleva/v1/pq/1.0.0`.
+    pub async fn establish_pq_session(&self, peer: PeerId) -> Result<(), NetworkError> {
+        self.send_cmd(P2pCommand::EstablishPqSession { peer }).await
+    }
+
+    /// Encrypts and transmits `payload` over the established hybrid PQ `AES-256-GCM` tunnel
+    /// with `peer`.
+    pub async fn send_pq_encrypted(
+        &self,
+        peer: PeerId,
+        payload: Vec<u8>,
+    ) -> Result<(), NetworkError> {
+        self.send_cmd(P2pCommand::SendPqEncrypted { peer, payload })
+            .await
+    }
+
+    /// Records a misbehavior strike against `peer` (e.g., invalid ML-DSA-87 signature or
+    /// equivocating payload). Once strikes reach `max_peer_strikes`, the peer is banned in
+    /// `block_list`, removed from Kademlia routing, and immediately disconnected.
+    pub async fn report_peer_misbehavior(
+        &self,
+        peer: PeerId,
+        reason: impl Into<String>,
+    ) -> Result<(), NetworkError> {
+        self.send_cmd(P2pCommand::ReportPeerMisbehavior {
+            peer,
+            reason: reason.into(),
+        })
+        .await
+    }
+
+    /// Removes `peer` from the Swarm `block_list` and clears any recorded strikes.
+    pub async fn unban_peer(&self, peer: PeerId) -> Result<(), NetworkError> {
+        self.send_cmd(P2pCommand::UnbanPeer(peer)).await
+    }
+
     /// Signals the background P2P Swarm task to shut down cleanly.
     pub async fn shutdown(&self) -> Result<(), NetworkError> {
         self.send_cmd(P2pCommand::Shutdown).await
@@ -384,6 +551,23 @@ pub fn spawn_p2p_prioritized(
             "max_inbound_per_ip must be greater than zero".into(),
         ));
     }
+    if config.max_peer_strikes == 0 {
+        return Err(NetworkError::InvalidConfig(
+            "max_peer_strikes must be greater than zero".into(),
+        ));
+    }
+
+    let pq_identity_kp = match config.pq_identity_keypair.clone() {
+        Some(kp) => kp,
+        None => KeyPair::generate(SignatureAlgorithm::MlDsa87).map_err(|e| {
+            NetworkError::InvalidConfig(format!("failed to generate PQ transport keypair: {e}"))
+        })?,
+    };
+    let pq_session_manager =
+        PqSessionManager::new(config.chain_id, pq_identity_kp, config.max_peers).map_err(|e| {
+            NetworkError::InvalidConfig(format!("invalid PQ transport identity keypair: {e}"))
+        })?;
+    let local_pq_address = pq_session_manager.local_address();
 
     let identity = config
         .identity
@@ -439,16 +623,27 @@ pub fn spawn_p2p_prioritized(
     let local_peer_id = *swarm.local_peer_id();
     active_peers.store(0, Ordering::Relaxed);
     let gossip_ready_peers = Arc::new(AtomicUsize::new(0));
+    let banned_peers = Arc::new(AtomicUsize::new(0));
+    let kademlia_routing_peers = Arc::new(AtomicUsize::new(0));
+    let denied_connections = Arc::new(AtomicUsize::new(0));
+    let pq_sessions = Arc::new(AtomicUsize::new(0));
 
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (tx_cmd_tx, tx_cmd_rx) = mpsc::channel(TX_COMMAND_CHANNEL_CAPACITY);
     let (priority_tx, priority_rx) = mpsc::channel(PRIORITY_EVENT_CHANNEL_CAPACITY);
     let (tx_event_tx, tx_event_rx) = mpsc::channel(TX_EVENT_CHANNEL_CAPACITY);
+    let (pq_event_tx, _) = broadcast::channel(PQ_EVENT_CHANNEL_CAPACITY);
 
     let handle = P2pHandle {
         local_peer_id,
+        local_pq_address,
         active_peers: Arc::clone(&active_peers),
         gossip_ready_peers: Arc::clone(&gossip_ready_peers),
+        banned_peers: Arc::clone(&banned_peers),
+        kademlia_routing_peers: Arc::clone(&kademlia_routing_peers),
+        denied_connections: Arc::clone(&denied_connections),
+        pq_sessions: Arc::clone(&pq_sessions),
+        pq_event_tx: pq_event_tx.clone(),
         cmd_tx,
         tx_cmd_tx,
     };
@@ -460,11 +655,22 @@ pub fn spawn_p2p_prioritized(
         reserved: config.reserved_peers.iter().copied().collect(),
         inbound_limiter: InboundIpLimiter::new(config.max_inbound_per_ip),
         application_validation: config.application_validation,
+        max_peer_strikes: config.max_peer_strikes,
         connected_peers: HashSet::new(),
         peer_topics: HashMap::new(),
         sync_requests: HashMap::new(),
+        peer_strikes: HashMap::new(),
         active_peers,
         gossip_ready_peers,
+        banned_peers,
+        kademlia_routing_peers,
+        denied_connections,
+        pq_session_manager,
+        pq_sessions,
+        pq_event_tx,
+        pq_outbound_requests: HashMap::new(),
+        pq_in_flight_tx: HashSet::new(),
+        pq_outbound_queues: HashMap::new(),
         priority_tx,
         tx_event_tx,
     };
@@ -555,6 +761,12 @@ fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PqOutboundKind {
+    Handshake,
+    EncryptedFrame,
+}
+
 /// Mutable state of the swarm loop.
 struct SwarmState {
     tx_topic_hash: TopicHash,
@@ -563,13 +775,521 @@ struct SwarmState {
     reserved: HashSet<PeerId>,
     inbound_limiter: InboundIpLimiter,
     application_validation: bool,
+    max_peer_strikes: u32,
     connected_peers: HashSet<PeerId>,
     peer_topics: HashMap<PeerId, HashSet<TopicHash>>,
     sync_requests: HashMap<OutboundRequestId, SyncRequest>,
+    peer_strikes: HashMap<PeerId, u32>,
     active_peers: Arc<AtomicUsize>,
     gossip_ready_peers: Arc<AtomicUsize>,
+    banned_peers: Arc<AtomicUsize>,
+    kademlia_routing_peers: Arc<AtomicUsize>,
+    denied_connections: Arc<AtomicUsize>,
+    pq_session_manager: PqSessionManager,
+    pq_sessions: Arc<AtomicUsize>,
+    pq_event_tx: broadcast::Sender<PqEvent>,
+    pq_outbound_requests: HashMap<OutboundRequestId, (PeerId, PqOutboundKind)>,
+    pq_in_flight_tx: HashSet<PeerId>,
+    pq_outbound_queues: HashMap<PeerId, VecDeque<Vec<u8>>>,
     priority_tx: mpsc::Sender<P2pEvent>,
     tx_event_tx: mpsc::Sender<P2pEvent>,
+}
+
+impl SwarmState {
+    /// Queues a priority event; `false` if the event receiver is gone (stop the swarm task).
+    fn emit_priority(&self, event: P2pEvent) -> bool {
+        emit_event(&self.priority_tx, event).is_ok()
+    }
+
+    fn emit_pq(&self, event: PqEvent) {
+        let _ = self.pq_event_tx.send(event);
+    }
+
+    fn refresh_pq_session_count(&self) {
+        self.pq_sessions
+            .store(self.pq_session_manager.session_count(), Ordering::Relaxed);
+    }
+
+    fn clear_peer_pq_state(&mut self, peer: &PeerId) {
+        self.pq_session_manager.remove_peer(peer);
+        self.pq_in_flight_tx.remove(peer);
+        self.pq_outbound_queues.remove(peer);
+        self.pq_outbound_requests.retain(|_, (p, _)| p != peer);
+        self.refresh_pq_session_count();
+    }
+
+    fn establish_pq_session(&mut self, swarm: &mut Swarm<ElevaBehaviour>, peer: PeerId) {
+        if peer == *swarm.local_peer_id() {
+            warn!(%peer, "refusing PQ handshake with local PeerId");
+            return;
+        }
+        if swarm.behaviour().block_list.blocked_peers().contains(&peer) {
+            debug!(%peer, "refusing PQ handshake with blocked peer");
+            return;
+        }
+        let init = match self.pq_session_manager.initiate_handshake(peer) {
+            Ok(init) => init,
+            Err(err) => {
+                warn!(%peer, %err, "failed to initiate hybrid PQ handshake");
+                return;
+            }
+        };
+        let raw = match init.to_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.pq_session_manager.clear_pending(&peer);
+                warn!(%peer, %err, "failed to serialize PQ handshake init");
+                return;
+            }
+        };
+        let req_id = swarm
+            .behaviour_mut()
+            .pq_transport
+            .send_request(&peer, PqTransportRequest::HandshakeInit(raw));
+        self.pq_outbound_requests
+            .insert(req_id, (peer, PqOutboundKind::Handshake));
+        debug!(%peer, %req_id, "dispatched hybrid PQ handshake init");
+    }
+
+    fn enqueue_or_send_pq_encrypted(
+        &mut self,
+        swarm: &mut Swarm<ElevaBehaviour>,
+        peer: PeerId,
+        payload: Vec<u8>,
+    ) {
+        if !self.pq_session_manager.has_session(&peer) {
+            warn!(%peer, "dropping outbound PQ encrypted payload: no active PQ session");
+            return;
+        }
+        if self.pq_in_flight_tx.contains(&peer) {
+            let queue = self.pq_outbound_queues.entry(peer).or_default();
+            if queue.len() >= MAX_QUEUED_PQ_FRAMES_PER_PEER {
+                warn!(%peer, "dropping outbound PQ encrypted payload: per-peer queue full");
+                return;
+            }
+            queue.push_back(payload);
+            return;
+        }
+        self.dispatch_pq_encrypted(swarm, peer, &payload);
+    }
+
+    fn dispatch_pq_encrypted(
+        &mut self,
+        swarm: &mut Swarm<ElevaBehaviour>,
+        peer: PeerId,
+        payload: &[u8],
+    ) {
+        let frame = match self.pq_session_manager.encrypt_for(&peer, payload) {
+            Ok(frame) => frame,
+            Err(err) => {
+                warn!(%peer, %err, "failed to encrypt outbound PQ transport payload");
+                return;
+            }
+        };
+        let req_id = swarm.behaviour_mut().pq_transport.send_request(
+            &peer,
+            PqTransportRequest::EncryptedFrame {
+                session_id: frame.session_id,
+                seq: frame.seq,
+                ciphertext: frame.ciphertext,
+            },
+        );
+        self.pq_in_flight_tx.insert(peer);
+        self.pq_outbound_requests
+            .insert(req_id, (peer, PqOutboundKind::EncryptedFrame));
+        trace!(%peer, %req_id, seq = frame.seq, "dispatched PQ encrypted transport frame");
+    }
+
+    fn flush_next_pq_encrypted(&mut self, swarm: &mut Swarm<ElevaBehaviour>, peer: PeerId) {
+        self.pq_in_flight_tx.remove(&peer);
+        let next = self
+            .pq_outbound_queues
+            .get_mut(&peer)
+            .and_then(VecDeque::pop_front);
+        if self
+            .pq_outbound_queues
+            .get(&peer)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.pq_outbound_queues.remove(&peer);
+        }
+        if let Some(payload) = next
+            && self.pq_session_manager.has_session(&peer)
+        {
+            self.dispatch_pq_encrypted(swarm, peer, &payload);
+        }
+    }
+
+    fn refresh_kademlia_routing_count(&self, swarm: &mut Swarm<ElevaBehaviour>) {
+        let count: usize = swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .map(|bucket| bucket.num_entries())
+            .sum();
+        self.kademlia_routing_peers.store(count, Ordering::Relaxed);
+    }
+
+    /// Records a misbehavior strike against `peer`; at `max_peer_strikes` the peer is banned in
+    /// `block_list`, removed from Kademlia and disconnected. Returns `false` only if the event
+    /// receiver is gone.
+    fn record_peer_strike(
+        &mut self,
+        swarm: &mut Swarm<ElevaBehaviour>,
+        peer: PeerId,
+        reason: String,
+    ) -> bool {
+        if peer == *swarm.local_peer_id() {
+            warn!(%peer, %reason, "ignoring misbehavior strike targeting local PeerId");
+            return true;
+        }
+
+        if swarm.behaviour().block_list.blocked_peers().contains(&peer) {
+            let _ = swarm.disconnect_peer_id(peer);
+            return true;
+        }
+
+        // Prevent Sybil memory exhaustion from disconnected ephemeral peers.
+        let strike_cap = self.max_peers.max(MAX_TRACKED_STRIKE_PEERS);
+        if !self.peer_strikes.contains_key(&peer) && self.peer_strikes.len() >= strike_cap {
+            self.peer_strikes
+                .retain(|tracked_peer, _| self.connected_peers.contains(tracked_peer));
+        }
+
+        let strikes = self.peer_strikes.entry(peer).or_insert(0);
+        *strikes = strikes.saturating_add(1);
+        let current_strikes = *strikes;
+
+        warn!(
+            %peer,
+            strikes = current_strikes,
+            max_peer_strikes = self.max_peer_strikes,
+            %reason,
+            "recorded peer misbehavior strike"
+        );
+
+        if current_strikes >= self.max_peer_strikes {
+            self.peer_strikes.remove(&peer);
+            self.clear_peer_pq_state(&peer);
+            let newly_banned = swarm.behaviour_mut().block_list.block_peer(peer);
+            swarm.behaviour_mut().kademlia.remove_peer(&peer);
+            let _ = swarm.disconnect_peer_id(peer);
+
+            let banned_total = swarm.behaviour().block_list.blocked_peers().len();
+            self.banned_peers.store(banned_total, Ordering::Relaxed);
+            self.refresh_kademlia_routing_count(swarm);
+
+            if newly_banned {
+                warn!(
+                    %peer,
+                    strikes = current_strikes,
+                    banned_total,
+                    %reason,
+                    "peer reached strike limit; banned and disconnected"
+                );
+                return self.emit_priority(P2pEvent::PeerBanned { peer, reason });
+            }
+        }
+
+        true
+    }
+
+    fn unban_peer(&mut self, swarm: &mut Swarm<ElevaBehaviour>, peer: PeerId) {
+        let removed = swarm.behaviour_mut().block_list.unblock_peer(peer);
+        self.peer_strikes.remove(&peer);
+        let banned_total = swarm.behaviour().block_list.blocked_peers().len();
+        self.banned_peers.store(banned_total, Ordering::Relaxed);
+        if removed {
+            info!(%peer, banned_total, "unbanned P2P peer");
+        } else {
+            debug!(%peer, "unban requested for peer not in block_list");
+        }
+    }
+
+    fn handle_pq_transport_event(
+        &mut self,
+        swarm: &mut Swarm<ElevaBehaviour>,
+        pq_ev: request_response::Event<PqTransportRequest, PqTransportResponse>,
+    ) -> bool {
+        match pq_ev {
+            request_response::Event::Message { peer, message, .. } => {
+                if swarm.behaviour().block_list.blocked_peers().contains(&peer) {
+                    debug!(%peer, "ignoring PQ transport message from blocked peer");
+                    return true;
+                }
+                match message {
+                    request_response::Message::Request {
+                        request, channel, ..
+                    } => match request {
+                        PqTransportRequest::HandshakeInit(raw) => {
+                            let res = if raw.len() > MAX_PQ_HANDSHAKE_FRAME_BYTES {
+                                Err(format!("oversized PQ handshake init ({} bytes)", raw.len()))
+                            } else {
+                                PqHandshakeInit::from_bytes(&raw)
+                                    .map_err(|e| format!("malformed PQ handshake init: {e}"))
+                                    .and_then(|init| {
+                                        self.pq_session_manager
+                                            .handle_handshake_init(peer, &init)
+                                            .map_err(|e| {
+                                                format!("PQ handshake init verification failed: {e}")
+                                            })
+                                    })
+                                    .and_then(|(resp, peer_address, session_id)| {
+                                        resp.to_bytes()
+                                            .map(|bytes| (bytes, peer_address, session_id))
+                                            .map_err(|e| {
+                                                format!("PQ handshake response encode failed: {e}")
+                                            })
+                                    })
+                            };
+                            match res {
+                                Ok((resp_bytes, peer_address, session_id)) => {
+                                    self.pq_in_flight_tx.remove(&peer);
+                                    self.pq_outbound_queues.remove(&peer);
+                                    self.refresh_pq_session_count();
+                                    let _ = swarm.behaviour_mut().pq_transport.send_response(
+                                        channel,
+                                        PqTransportResponse::HandshakeResponse(resp_bytes),
+                                    );
+                                    info!(
+                                        %peer,
+                                        %peer_address,
+                                        %session_id,
+                                        active_pq_sessions = self.pq_session_manager.session_count(),
+                                        "hybrid PQ transport session established (responder)"
+                                    );
+                                    self.emit_pq(PqEvent::SessionEstablished {
+                                        peer,
+                                        peer_address,
+                                        session_id,
+                                    });
+                                    true
+                                }
+                                Err(reason) => {
+                                    let _ = swarm.behaviour_mut().pq_transport.send_response(
+                                        channel,
+                                        PqTransportResponse::Error("PQ handshake rejected".into()),
+                                    );
+                                    self.record_peer_strike(swarm, peer, reason)
+                                }
+                            }
+                        }
+                        PqTransportRequest::EncryptedFrame {
+                            session_id,
+                            seq,
+                            ciphertext,
+                        } => {
+                            let frame = PqEncryptedFrame {
+                                session_id,
+                                seq,
+                                ciphertext,
+                            };
+                            match self.pq_session_manager.decrypt_from(&peer, &frame) {
+                                Ok(payload) => {
+                                    let _ = swarm.behaviour_mut().pq_transport.send_response(
+                                        channel,
+                                        PqTransportResponse::Ack { session_id, seq },
+                                    );
+                                    self.emit_pq(PqEvent::EncryptedMessage {
+                                        from: peer,
+                                        session_id,
+                                        payload,
+                                    });
+                                    true
+                                }
+                                Err(err) => {
+                                    let _ = swarm.behaviour_mut().pq_transport.send_response(
+                                        channel,
+                                        PqTransportResponse::Error(
+                                            "PQ encrypted frame rejected".into(),
+                                        ),
+                                    );
+                                    self.record_peer_strike(
+                                        swarm,
+                                        peer,
+                                        format!("invalid PQ encrypted frame: {err}"),
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    request_response::Message::Response {
+                        request_id,
+                        response,
+                    } => {
+                        let tracked = self.pq_outbound_requests.remove(&request_id);
+                        match response {
+                            PqTransportResponse::HandshakeResponse(raw) => {
+                                let res = if raw.len() > MAX_PQ_HANDSHAKE_FRAME_BYTES {
+                                    Err(format!(
+                                        "oversized PQ handshake response ({} bytes)",
+                                        raw.len()
+                                    ))
+                                } else {
+                                    PqHandshakeResponse::from_bytes(&raw)
+                                        .map_err(|e| format!("malformed PQ handshake response: {e}"))
+                                        .and_then(|resp| {
+                                            self.pq_session_manager
+                                                .handle_handshake_response(peer, &resp)
+                                                .map_err(|e| {
+                                                    format!(
+                                                        "PQ handshake response verification failed: {e}"
+                                                    )
+                                                })
+                                        })
+                                };
+                                match res {
+                                    Ok((peer_address, session_id)) => {
+                                        self.pq_in_flight_tx.remove(&peer);
+                                        self.pq_outbound_queues.remove(&peer);
+                                        self.refresh_pq_session_count();
+                                        info!(
+                                            %peer,
+                                            %peer_address,
+                                            %session_id,
+                                            active_pq_sessions = self.pq_session_manager.session_count(),
+                                            "hybrid PQ transport session established (initiator)"
+                                        );
+                                        self.emit_pq(PqEvent::SessionEstablished {
+                                            peer,
+                                            peer_address,
+                                            session_id,
+                                        });
+                                        true
+                                    }
+                                    Err(reason) => self.record_peer_strike(swarm, peer, reason),
+                                }
+                            }
+                            PqTransportResponse::Ack { .. } => {
+                                self.flush_next_pq_encrypted(swarm, peer);
+                                true
+                            }
+                            PqTransportResponse::EncryptedFrame {
+                                session_id,
+                                seq,
+                                ciphertext,
+                            } => {
+                                let frame = PqEncryptedFrame {
+                                    session_id,
+                                    seq,
+                                    ciphertext,
+                                };
+                                match self.pq_session_manager.decrypt_from(&peer, &frame) {
+                                    Ok(payload) => {
+                                        self.emit_pq(PqEvent::EncryptedMessage {
+                                            from: peer,
+                                            session_id,
+                                            payload,
+                                        });
+                                        self.flush_next_pq_encrypted(swarm, peer);
+                                        true
+                                    }
+                                    Err(err) => {
+                                        self.flush_next_pq_encrypted(swarm, peer);
+                                        self.record_peer_strike(
+                                            swarm,
+                                            peer,
+                                            format!("invalid PQ encrypted response frame: {err}"),
+                                        )
+                                    }
+                                }
+                            }
+                            PqTransportResponse::Error(msg) => {
+                                warn!(%peer, %msg, "remote peer rejected PQ transport request");
+                                if matches!(tracked, Some((_, PqOutboundKind::Handshake))) {
+                                    self.pq_session_manager.clear_pending(&peer);
+                                }
+                                if matches!(tracked, Some((_, PqOutboundKind::EncryptedFrame))) {
+                                    self.flush_next_pq_encrypted(swarm, peer);
+                                }
+                                true
+                            }
+                        }
+                    }
+                }
+            }
+            request_response::Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                let tracked = self.pq_outbound_requests.remove(&request_id);
+                warn!(%peer, %request_id, %error, "outbound PQ transport request failed");
+                if matches!(tracked, Some((_, PqOutboundKind::Handshake))) {
+                    self.pq_session_manager.clear_pending(&peer);
+                }
+                if matches!(tracked, Some((_, PqOutboundKind::EncryptedFrame))) {
+                    self.flush_next_pq_encrypted(swarm, peer);
+                }
+                true
+            }
+            request_response::Event::InboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                if matches!(&error, InboundFailure::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidData)
+                {
+                    return self.record_peer_strike(
+                        swarm,
+                        peer,
+                        format!("malformed PQ transport wire frame: {error}"),
+                    );
+                }
+                warn!(%peer, %request_id, %error, "inbound PQ transport request failed");
+                true
+            }
+            request_response::Event::ResponseSent {
+                peer, request_id, ..
+            } => {
+                trace!(%peer, %request_id, "PQ transport response transmitted");
+                true
+            }
+        }
+    }
+
+    fn handle_kademlia_event(&mut self, swarm: &mut Swarm<ElevaBehaviour>, kad_ev: kad::Event) {
+        match kad_ev {
+            kad::Event::RoutingUpdated {
+                peer,
+                is_new_peer,
+                addresses,
+                old_peer,
+                ..
+            } => {
+                debug!(
+                    %peer,
+                    is_new_peer,
+                    addr_count = addresses.len(),
+                    ?old_peer,
+                    "Kademlia routing table updated"
+                );
+                self.refresh_kademlia_routing_count(swarm);
+            }
+            kad::Event::OutboundQueryProgressed {
+                id, result, step, ..
+            } => {
+                trace!(?id, ?result, ?step, "Kademlia outbound query progressed");
+            }
+            kad::Event::InboundRequest { request } => {
+                trace!(?request, "Kademlia inbound request handled");
+            }
+            kad::Event::UnroutablePeer { peer } => {
+                trace!(%peer, "Kademlia peer has no known listen address yet");
+            }
+            kad::Event::RoutablePeer { peer, address } => {
+                trace!(%peer, %address, "Kademlia routable peer discovered");
+            }
+            kad::Event::PendingRoutablePeer { peer, address } => {
+                trace!(%peer, %address, "Kademlia peer pending routing insertion");
+            }
+            kad::Event::ModeChanged { new_mode } => {
+                debug!(?new_mode, "Kademlia mode changed");
+            }
+        }
+    }
 }
 
 /// Outcome of handling one command.
@@ -627,6 +1347,20 @@ async fn handle_command(
                 .behaviour_mut()
                 .gossipsub
                 .report_message_validation_result(&message_id, &source, acceptance);
+        }
+        P2pCommand::EstablishPqSession { peer } => {
+            state.establish_pq_session(swarm, peer);
+        }
+        P2pCommand::SendPqEncrypted { peer, payload } => {
+            state.enqueue_or_send_pq_encrypted(swarm, peer, payload);
+        }
+        P2pCommand::ReportPeerMisbehavior { peer, reason } => {
+            if !state.record_peer_strike(swarm, peer, reason) {
+                return CommandOutcome::Shutdown;
+            }
+        }
+        P2pCommand::UnbanPeer(peer) => {
+            state.unban_peer(swarm, peer);
         }
         P2pCommand::Shutdown => {
             info!(peer_id = %swarm.local_peer_id(), "shutting down Eleva P2P swarm");
@@ -730,6 +1464,8 @@ async fn run_swarm_loop(
 
     state.active_peers.store(0, Ordering::Relaxed);
     state.gossip_ready_peers.store(0, Ordering::Relaxed);
+    state.kademlia_routing_peers.store(0, Ordering::Relaxed);
+    state.pq_sessions.store(0, Ordering::Relaxed);
 }
 
 /// Reports `acceptance` for a gossip message directly from the swarm task.
@@ -807,6 +1543,7 @@ fn handle_swarm_event(
                     .active_peers
                     .store(state.connected_peers.len(), Ordering::Relaxed);
                 state.peer_topics.remove(&peer_id);
+                state.clear_peer_pq_state(&peer_id);
                 refresh_gossip_ready_count(
                     &state.peer_topics,
                     &state.tx_topic_hash,
@@ -823,7 +1560,12 @@ fn handle_swarm_event(
             true
         }
         SwarmEvent::IncomingConnectionError { error, .. } => {
-            debug!(%error, "inbound P2P connection error");
+            if matches!(error, ListenError::Denied { .. }) {
+                state.denied_connections.fetch_add(1, Ordering::Relaxed);
+                warn!(%error, "denied inbound P2P connection from blocked peer");
+            } else {
+                debug!(%error, "inbound P2P connection error");
+            }
             true
         }
         SwarmEvent::Behaviour(behaviour_event) => match behaviour_event {
@@ -891,21 +1633,29 @@ fn handle_swarm_event(
                     true
                 }
             },
+            ElevaBehaviourEvent::PqTransport(pq_ev) => state.handle_pq_transport_event(swarm, pq_ev),
             ElevaBehaviourEvent::Identify(identify_ev) => {
                 if let identify::Event::Received { peer_id, info, .. } = identify_ev {
+                    if swarm.behaviour().block_list.blocked_peers().contains(&peer_id) {
+                        debug!(%peer_id, "ignoring identify response from blocked peer");
+                        return true;
+                    }
                     debug!(
                         %peer_id,
                         protocol = %info.protocol_version,
                         agent = %info.agent_version,
-                        "identified remote peer"
+                        addrs = info.listen_addrs.len(),
+                        "identified remote peer; registering listen addresses into Kademlia"
                     );
                     for addr in info
                         .listen_addrs
                         .into_iter()
                         .take(MAX_IDENTIFY_ADDRS_PER_PEER)
                     {
-                        swarm.add_peer_address(peer_id, addr);
+                        swarm.add_peer_address(peer_id, addr.clone());
+                        swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                     }
+                    state.refresh_kademlia_routing_count(swarm);
                 }
                 true
             }
@@ -913,6 +1663,11 @@ fn handle_swarm_event(
                 trace!(peer = %ping_ev.peer, result = ?ping_ev.result, "ping event");
                 true
             }
+            ElevaBehaviourEvent::Kademlia(kad_ev) => {
+                state.handle_kademlia_event(swarm, kad_ev);
+                true
+            }
+            ElevaBehaviourEvent::BlockList(never) => match never {},
         },
         _ => true,
     }
@@ -941,7 +1696,14 @@ fn handle_gossip_event(
                     &propagation_source,
                     MessageAcceptance::Reject,
                 );
-                return true;
+                return state.record_peer_strike(
+                    swarm,
+                    propagation_source,
+                    format!(
+                        "oversized gossipsub message ({} > {MAX_GOSSIP_MESSAGE_BYTES} bytes)",
+                        message.data.len()
+                    ),
+                );
             }
             let (event, queue, kind) = if message.topic == state.tx_topic_hash {
                 match Transaction::decode_canonical(&message.data) {
@@ -967,7 +1729,11 @@ fn handle_gossip_event(
                             &propagation_source,
                             MessageAcceptance::Reject,
                         );
-                        return true;
+                        return state.record_peer_strike(
+                            swarm,
+                            propagation_source,
+                            format!("malformed canonical transaction frame: {err}"),
+                        );
                     }
                 }
             } else if message.topic == state.consensus_topic_hash {
@@ -994,7 +1760,11 @@ fn handle_gossip_event(
                             &propagation_source,
                             MessageAcceptance::Reject,
                         );
-                        return true;
+                        return state.record_peer_strike(
+                            swarm,
+                            propagation_source,
+                            format!("malformed canonical consensus frame: {err}"),
+                        );
                     }
                 }
             } else {

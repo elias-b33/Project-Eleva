@@ -2,7 +2,7 @@
 
 [package]
 name = "eleva-wallet"
-version = "0.1.0"
+version = "0.2.0"
 description = "Project Eleva (ELV) — Post-Quantum Desktop Wallet (Experimental Testnet)"
 authors = ["Project Eleva Contributors"]
 edition = "2024"

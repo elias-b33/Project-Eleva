@@ -9,10 +9,11 @@ use eleva_core::{
 };
 use eleva_crypto::{Address, KeyPair, Network, SignatureAlgorithm};
 use eleva_storage::{
-    BLOCK_HASH_TO_HEIGHT, BLOCKS_BY_HEIGHT, CHAIN_META, LedgerStore, MAX_FINALITY_PROOF_BYTES,
-    RedbLedgerStore, SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION, StorageError,
+    BLOCK_HASH_TO_HEIGHT, BLOCKS_BY_HEIGHT, CHAIN_META, FINALITY_PROOFS, LedgerStore,
+    MAX_FINALITY_PROOF_BYTES, RedbLedgerStore, SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION,
+    StorageError,
 };
-use redb::Database;
+use redb::{Database, ReadableDatabase, TableDefinition};
 use std::path::Path;
 use tempfile::tempdir;
 
@@ -271,5 +272,60 @@ fn verify_integrity_detects_broken_prev_hash_linkage_below_the_tip() {
     assert!(
         matches!(&err, StorageError::CorruptedIndex(msg) if msg.contains("prev_hash linkage at height 3")),
         "got {err:?}"
+    );
+}
+
+/// A v0.2.0-testnet database kept QCs in a separate `block_qcs` table (written after the block,
+/// not with it) and had no schema version. Opening it migrates those QCs into the single
+/// finality-proof store and deletes the legacy table, so exactly one QC store remains.
+#[test]
+fn legacy_block_qcs_table_is_migrated_into_the_single_finality_proof_store() {
+    const LEGACY_BLOCK_QCS: TableDefinition<u64, &[u8]> = TableDefinition::new("block_qcs");
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("ledger.redb");
+    let chain = build_chain(&path, 3);
+    let genesis_hash = chain[0].0.hash().expect("hash");
+
+    // Rewrite the database into the v0.2.0 layout: QCs only in `block_qcs` (plus one stray entry
+    // for a height that has no block), no finality proofs, no schema version.
+    {
+        let db = Database::open(&path).expect("raw open");
+        let txn = db.begin_write().expect("write txn");
+        {
+            let mut meta = txn.open_table(CHAIN_META).expect("meta table");
+            meta.remove(SCHEMA_VERSION_KEY).expect("remove key");
+            let mut legacy = txn.open_table(LEGACY_BLOCK_QCS).expect("legacy table");
+            for h in 1..=3u64 {
+                legacy
+                    .insert(h, format!("legacy-qc-{h}").as_bytes())
+                    .expect("insert legacy qc");
+            }
+            legacy.insert(99u64, b"orphan".as_slice()).expect("orphan");
+        }
+        txn.delete_table(FINALITY_PROOFS).expect("drop proofs");
+        txn.commit().expect("commit");
+    }
+
+    let store = RedbLedgerStore::open_existing(&path).expect("v0.2.0 database opens");
+    for h in 1..=3u64 {
+        assert_eq!(
+            store.get_finality_proof(h).expect("read proof"),
+            Some(format!("legacy-qc-{h}").into_bytes())
+        );
+    }
+    assert_eq!(store.get_finality_proof(99).expect("orphan"), None);
+    store
+        .verify_integrity(Some(genesis_hash))
+        .expect("migrated database verifies");
+    store.close().expect("close");
+
+    let db = Database::open(&path).expect("raw reopen");
+    let read = db.begin_read().expect("read txn");
+    assert!(
+        matches!(
+            read.open_table(LEGACY_BLOCK_QCS),
+            Err(redb::TableError::TableDoesNotExist(_))
+        ),
+        "legacy block_qcs table must be gone after migration"
     );
 }

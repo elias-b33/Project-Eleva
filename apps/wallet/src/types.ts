@@ -21,6 +21,8 @@ export interface WalletStatus {
   account_count: number;
   accounts: PublicAccountInfo[];
   vault_path: string;
+  auto_lock_secs: number;
+  idle_remaining_secs: number | null;
 }
 
 export interface CreateWalletResponse {
@@ -152,4 +154,70 @@ export interface RpcFaucetResponse {
   block_height: number | null;
 }
 
-export type ActiveTab = "overview" | "send" | "receive" | "security";
+export interface WatchOnlyAccount {
+  format: string;
+  network: WalletNetwork | "MainnetReserved";
+  address_bech32m: string;
+  algorithm: string;
+  public_key_hex: string;
+  label: string;
+  checksum_sha384: string;
+}
+
+export interface UnsignedSigningPackage {
+  format: string;
+  network: WalletNetwork | "MainnetReserved";
+  chain_id: number;
+  sender_bech32m: string;
+  recipient_bech32m: string;
+  amount_atomic: number;
+  amount_elv: string;
+  fee_atomic: number;
+  fee_elv: string;
+  nonce: number;
+  memo_utf8_lossy: string;
+  algorithm: string;
+  unsigned_ecbe_hex: string;
+  signing_digest_sha384: string;
+  sas_fingerprint: string;
+  envelope_checksum_sha384: string;
+}
+
+/** Backend-held review of an unsigned package; signing accepts only `preview_id`. */
+export interface AirGapSigningPreview {
+  preview_id: string;
+  account_index: number;
+  package: UnsignedSigningPackage;
+}
+
+export interface SignedBroadcastPackage {
+  format: string;
+  network: WalletNetwork | "MainnetReserved";
+  chain_id: number;
+  tx_id: string;
+  source_signing_digest_sha384: string;
+  sas_fingerprint: string;
+  signed_ecbe_hex: string;
+  envelope_checksum_sha384: string;
+}
+
+export interface VerifiedAirGapSummary {
+  tx_id: string;
+  network: WalletNetwork | "MainnetReserved";
+  chain_id: number;
+  sender: string;
+  recipient: string;
+  amount_elv: string;
+  amount_atomic: number;
+  fee_elv: string;
+  fee_atomic: number;
+  nonce: number;
+  memo: string;
+  algorithm: string;
+  sas_fingerprint: string;
+  encoded_bytes: number;
+  cross_checked_unsigned: boolean;
+  raw_tx_hex: string;
+}
+
+export type ActiveTab = "overview" | "send" | "receive" | "airgap" | "security";

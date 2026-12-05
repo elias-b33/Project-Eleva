@@ -715,3 +715,290 @@ fn end_to_end_pos_validator_set_bft_equivocation_and_automatic_slashing() {
     assert!(post_slash_validators.contains(&val_addrs[2]));
     assert_eq!(post_slash_validators.total_voting_power(), 300_000);
 }
+
+/// Helper: drives 4 live `TendermintEngine` instances through one full BFT height until every
+/// validator commits `target_height` and returns each validator's finalized QuorumCertificate.
+fn drive_four_node_bft_height(
+    engines: &mut [TendermintEngine<RedbLedgerStore>],
+    target_height: u64,
+    timestamp_ms: u64,
+) -> Vec<eleva_consensus::QuorumCertificate> {
+    let mut queue: std::collections::VecDeque<ConsensusMessage> = std::collections::VecDeque::new();
+    for eng in engines.iter_mut() {
+        let msgs = eng
+            .start_round(0, vec![], timestamp_ms)
+            .expect("start_round(0) must succeed");
+        queue.extend(msgs);
+    }
+
+    let mut qcs: Vec<Option<eleva_consensus::QuorumCertificate>> = vec![None; engines.len()];
+    let mut steps = 0usize;
+    while let Some(msg) = queue.pop_front() {
+        steps += 1;
+        assert!(steps < 500, "BFT height {target_height} exceeded message budget");
+        for (idx, eng) in engines.iter_mut().enumerate() {
+            let res = eng
+                .on_message(msg.clone())
+                .expect("honest validator on_message must succeed");
+            if let Some((sealed, qc)) = res.finalized {
+                assert_eq!(sealed.block.header.height, target_height);
+                qcs[idx] = Some(qc);
+            }
+            queue.extend(res.outbound);
+        }
+    }
+
+    qcs.into_iter()
+        .map(|opt| opt.expect("every honest validator must finalize target height"))
+        .collect()
+}
+
+#[test]
+fn persisted_block_qc_survives_cold_restart() {
+    let tmp = tempdir().expect("create tempdir");
+    let (kps, validators) = canonical_four_validators();
+    let treasury = Address::from_public_key(deterministic_keypair(0xA5).public_key());
+    let genesis_cfg = basic_genesis_config(treasury);
+    let chain_id = genesis_cfg.chain_id;
+
+    let db_paths: Vec<_> = (0..4)
+        .map(|i| tmp.path().join(format!("qc_val_{i}")).join("ledger.redb"))
+        .collect();
+    let wal_paths: Vec<_> = (0..4)
+        .map(|i| tmp.path().join(format!("qc_val_{i}")).join("bft.wal"))
+        .collect();
+
+    let mut engines: Vec<TendermintEngine<RedbLedgerStore>> = (0..4)
+        .map(|i| {
+            let store = RedbLedgerStore::open_or_create(&db_paths[i]).expect("open redb");
+            TendermintEngine::initialize_or_load_with_wal(
+                store,
+                &genesis_cfg,
+                validators.clone(),
+                kps[i].clone(),
+                &wal_paths[i],
+            )
+            .expect("init BFT engine with WAL")
+        })
+        .collect();
+
+    // Finalize height 1 with a real ML-DSA-87 QuorumCertificate across all 4 validators.
+    let qcs = drive_four_node_bft_height(&mut engines, 1, GENESIS_TIMESTAMP_MS + 1_000);
+    let expected_qc = qcs[0].clone();
+    expected_qc
+        .verify(&validators, chain_id)
+        .expect("finalized QC must verify");
+
+    // Drop every engine and redb handle completely to simulate full node cold restart.
+    drop(engines);
+
+    // Cold-reopen validator 0 from disk: the QC committed atomically with block 1 must serve
+    // height 1 (QCs are not cached in RAM; the finality-proof store is their only home).
+    let reopened_store = RedbLedgerStore::open_or_create(&db_paths[0]).expect("reopen redb");
+    let restarted = TendermintEngine::initialize_or_load_with_wal(
+        reopened_store,
+        &genesis_cfg,
+        validators.clone(),
+        kps[0].clone(),
+        &wal_paths[0],
+    )
+    .expect("cold-restart BFT engine");
+
+    assert_eq!(restarted.height(), 2);
+    let stored_qc = restarted
+        .qc_for_height(1)
+        .expect("read stored QC")
+        .expect("qc_for_height must serve the stored QC after a cold restart");
+
+    let durable_qc = restarted
+        .load_qc_for_height(1)
+        .expect("load durable QC from the finality-proof store")
+        .expect("height 1 QC must survive restart on disk");
+    assert_eq!(durable_qc, expected_qc);
+    assert_eq!(stored_qc, durable_qc);
+    durable_qc
+        .verify(&validators, chain_id)
+        .expect("cold-reloaded QC must pass full ML-DSA-87 verification");
+
+    assert!(
+        restarted
+            .load_qc_for_height(99)
+            .expect("missing height lookup")
+            .is_none()
+    );
+}
+
+#[test]
+fn epoch_boundary_rotates_pos_validator_set() {
+    use eleva_storage::LedgerStore;
+
+    let tmp = tempdir().expect("create tempdir");
+    let mut val_kps = [
+        deterministic_keypair(0x71),
+        deterministic_keypair(0x72),
+        deterministic_keypair(0x73),
+        deterministic_keypair(0x74),
+    ];
+    val_kps.sort_by_key(|kp| Address::from_public_key(kp.public_key()));
+    let val_addrs: Vec<Address> = val_kps
+        .iter()
+        .map(|kp| Address::from_public_key(kp.public_key()))
+        .collect();
+    let treasury_addr = Address::from_public_key(deterministic_keypair(0x79).public_key());
+
+    let val_balance = 1_000_000 * BASE_UNITS_PER_ELV;
+    let treasury_balance = MAX_SUPPLY_ATOMIC - 4 * val_balance;
+
+    let genesis_cfg = GenesisConfig {
+        chain_id: Network::Devnet.chain_id(),
+        timestamp_ms: GENESIS_TIMESTAMP_MS,
+        min_tx_fee: DEFAULT_MIN_TX_FEE,
+        allocations: vec![
+            GenesisAllocation {
+                address: val_addrs[0],
+                amount: val_balance,
+                label: "val0".into(),
+            },
+            GenesisAllocation {
+                address: val_addrs[1],
+                amount: val_balance,
+                label: "val1".into(),
+            },
+            GenesisAllocation {
+                address: val_addrs[2],
+                amount: val_balance,
+                label: "val2".into(),
+            },
+            GenesisAllocation {
+                address: val_addrs[3],
+                amount: val_balance,
+                label: "val3".into(),
+            },
+            GenesisAllocation {
+                address: treasury_addr,
+                amount: treasury_balance,
+                label: "treasury".into(),
+            },
+        ],
+    };
+    let chain_id = genesis_cfg.chain_id;
+    let chain_cfg = ChainConfig {
+        chain_id,
+        min_tx_fee: genesis_cfg.min_tx_fee,
+    };
+
+    // Build genesis and a height-1 state where all 4 validators staked via PoS and val3 got jailed.
+    let (genesis_block, mut state1) = genesis_cfg.build_genesis().expect("build genesis");
+    let stake_amt = 100_000 * BASE_UNITS_PER_ELV;
+    for i in 0..4 {
+        state1
+            .stake_as_validator(val_addrs[i], val_kps[i].public_key(), stake_amt, 0)
+            .expect("validator stake");
+    }
+    let initial_validators =
+        validator_set_from_pos_state(&state1).expect("initial 4-validator PoS set");
+    assert_eq!(initial_validators.len(), 4);
+
+    // Slash & jail validator #3 via verified ML-DSA-87 equivocation evidence in state1.
+    let vote_a = Vote::sign_new(
+        chain_id,
+        1,
+        0,
+        VoteType::Prevote,
+        Some(raw_sha384(b"epoch-fork-A")),
+        &val_kps[3],
+    )
+    .expect("vote A");
+    let vote_b = Vote::sign_new(
+        chain_id,
+        1,
+        0,
+        VoteType::Prevote,
+        Some(raw_sha384(b"epoch-fork-B")),
+        &val_kps[3],
+    )
+    .expect("vote B");
+    let evidence = EquivocationEvidence { vote_a, vote_b };
+    verify_and_slash_equivocation(&mut state1, &evidence, &initial_validators, chain_id)
+        .expect("slash & jail val3");
+
+    let (block1, post_block1_state) = produce_block(
+        &genesis_block.header,
+        &state1,
+        vec![],
+        &val_kps[0],
+        GENESIS_TIMESTAMP_MS + 1_000,
+        &chain_cfg,
+    )
+    .expect("produce height-1 block with updated PoS state");
+
+    // Block 1 is committed with a real QC from the initial 4-validator set: engine boot verifies
+    // the stored tip's QC against the validator set and refuses a tip without one.
+    let block1_hash = block1.hash().expect("block 1 hash");
+    let block1_qc = eleva_consensus::QuorumCertificate {
+        chain_id,
+        height: 1,
+        round: 0,
+        block_hash: block1_hash,
+        precommits: val_kps
+            .iter()
+            .map(|kp| {
+                Vote::sign_new(chain_id, 1, 0, VoteType::Precommit, Some(block1_hash), kp)
+                    .expect("precommit for block 1")
+            })
+            .collect(),
+    };
+    block1_qc
+        .verify(&initial_validators, chain_id)
+        .expect("block 1 QC verifies");
+    let block1_qc_bytes =
+        eleva_core::CanonicalCodec::encode_canonical(&block1_qc).expect("encode block 1 QC");
+
+    // Seed all 4 node stores with genesis + height-1 block, then boot with initial 4-validator set
+    // and epoch_length = Some(2) so finalizing height 2 triggers automatic PoS epoch rotation.
+    let mut engines: Vec<TendermintEngine<RedbLedgerStore>> = (0..4)
+        .map(|i| {
+            let db_path = tmp.path().join(format!("epoch_val_{i}")).join("ledger.redb");
+            let store = RedbLedgerStore::open_or_create(&db_path).expect("open redb");
+            store
+                .commit_genesis(&genesis_block, &genesis_cfg.build_genesis().unwrap().1, genesis_cfg.min_tx_fee)
+                .expect("commit genesis");
+            store
+                .commit_finalized_block(&block1, &post_block1_state, &block1_qc_bytes)
+                .expect("commit block 1 with its QC");
+            let mut engine = TendermintEngine::initialize_or_load(
+                store,
+                &genesis_cfg,
+                initial_validators.clone(),
+                val_kps[i].clone(),
+            )
+            .expect("init engine at height 2");
+            engine.set_epoch_length(Some(2));
+            assert_eq!(engine.height(), 2);
+            assert_eq!(engine.validators().len(), 4);
+            assert!(engine.validators().contains(&val_addrs[3]));
+            engine
+        })
+        .collect();
+
+    // Finalize height 2 (epoch boundary: 2 % 2 == 0) via live 4-node BFT!
+    let _qcs = drive_four_node_bft_height(&mut engines, 2, GENESIS_TIMESTAMP_MS + 2_000);
+
+    // Every validator MUST have automatically rotated its active ValidatorSet to the 3 unjailed PoS validators.
+    for (idx, eng) in engines.iter().enumerate() {
+        assert_eq!(eng.height(), 3, "validator {idx} must advance to height 3");
+        assert_eq!(
+            eng.validators().len(),
+            3,
+            "validator {idx} must rotate from 4 down to 3 active PoS validators at epoch boundary"
+        );
+        assert!(
+            !eng.validators().contains(&val_addrs[3]),
+            "jailed validator #3 must be evicted at epoch boundary"
+        );
+        assert!(eng.validators().contains(&val_addrs[0]));
+        assert!(eng.validators().contains(&val_addrs[1]));
+        assert!(eng.validators().contains(&val_addrs[2]));
+        assert_eq!(eng.validators().total_voting_power(), 300_000);
+    }
+}

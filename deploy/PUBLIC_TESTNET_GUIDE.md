@@ -21,7 +21,7 @@ Deploy a live 4-node **Tendermint BFT** post-quantum testnet (**NIST FIPS 204 ML
   │  Ubuntu 24.04 VPS (UFW: 22, 80, 443, 9000/tcp ONLY)      │
   │                                                          │
   │  ┌────────────────────────────────────────────────────┐  │
-  │  │  Caddy v2 (eleva-caddy)                            │  │
+  │  │  Caddy v2 (eleva-caddy, 172.28.0.20)               │  │
   │  │  • Ports 80/443 (Auto Let's Encrypt TLS + WSS)     │  │
   │  │  • 64 KB request body cap + HSTS / security headers│  │
   │  └────────────────────────┬───────────────────────────┘  │
@@ -115,7 +115,18 @@ Edit `deploy/.env` and replace the placeholder domain with your real DNS hostnam
 ```env
 ELEVA_RPC_DOMAIN=rpc.testnet.yourdomain.com
 RUST_LOG=info
+# Browser origins allowed to send write requests (tx submit, faucet); see below.
+ELEVA_RPC_CORS_ORIGINS=https://your-explorer.vercel.app
 ```
+
+**RPC settings passed to the nodes** (by `deploy/docker-compose.public-testnet.yml`):
+
+| Variable | Set where | Value / meaning |
+| --- | --- | --- |
+| `ELEVA_RPC_CORS_ORIGINS` | `deploy/.env` | Comma-separated `http(s)://` origins (no trailing slash) whose browser pages may send **write** requests (`POST`: transaction submit, faucet). Leave it empty to allow only loopback origins; reads (`GET`, WebSocket) are open to every origin either way. Set it to your explorer's URL (e.g. the Vercel URL from Step 3) if visitors should use the faucet or submit transactions from the hosted explorer. `*` allows any origin and is not recommended. |
+| `ELEVA_RPC_TRUSTED_PROXIES` | compose file | `172.28.0.20`, Caddy's fixed address on the bridge network. The nodes take the client IP from `X-Forwarded-For` only when the request comes from this address, so per-client request, transaction and faucet budgets apply to real visitors instead of all visitors sharing Caddy's budget. If you change Caddy's `ipv4_address`, change this value too; never list addresses untrusted clients can connect from. |
+
+After changing `deploy/.env`, recreate the nodes so they pick up the new value: `docker compose -f deploy/docker-compose.public-testnet.yml up -d`.
 
 ### 2.4 Create the Keystore Passwords (Docker Secrets)
 
@@ -190,6 +201,7 @@ Press `Ctrl+C` to stop tailing logs (containers remain running in the background
    | `NEXT_PUBLIC_ELEVA_RPC_URL` | `https://rpc.testnet.yourdomain.com` | Production, Preview, Development |
 
 5. Click **Deploy**.
+6. If visitors should use the faucet or submit transactions from the hosted explorer, add its URL (e.g. `https://your-explorer.vercel.app`) to `ELEVA_RPC_CORS_ORIGINS` in `deploy/.env` on the VPS and run `docker compose -f deploy/docker-compose.public-testnet.yml up -d`. Without it, the nodes reject cross-origin write requests from the explorer with HTTP 403 (reads still work).
 
 Once deployed, open your `*.vercel.app` (or custom domain) Explorer URL:
 - The Explorer automatically connects over HTTPS to `https://rpc.testnet.yourdomain.com/api/v1/*`.
@@ -271,7 +283,8 @@ python3 -c 'print("A" * 70000)' | curl -s -o /dev/null -w "%{http_code}\n" \
 - [ ] **SSH hardening:** Disable password SSH login (`PasswordAuthentication no` in `/etc/ssh/sshd_config`) and use SSH keys only.
 - [ ] **Automatic OS updates:** Enable `unattended-upgrades` (`apt-get install -y unattended-upgrades && dpkg-reconfigure -f noninteractive unattended-upgrades`).
 - [ ] **Log & resource caps:** Already enforced in `deploy/docker-compose.public-testnet.yml` (`mem_limit`, `cpus`, and JSON log rotation `20m × 5` per container).
-- [ ] **Faucet & rate limits:** `eleva-rpc` enforces built-in per-address faucet cooldowns (60s default), write rate limits, and a 64 KiB body cap, backed by Caddy's edge 64 KB cap.
+- [ ] **Faucet & rate limits:** `eleva-rpc` enforces per-client request, transaction and faucet budgets (keyed on the real client IP via `ELEVA_RPC_TRUSTED_PROXIES` = Caddy's address), per-address and per-client faucet cooldowns, a global daily faucet cap, and a 64 KiB body cap, backed by Caddy's edge 64 KB cap.
+- [ ] **Browser write origins:** `ELEVA_RPC_CORS_ORIGINS` lists only origins you operate (your explorer), not `*`.
 - [ ] **Key material:** `deploy/secrets/*.txt` are owned by uid `10001`, mode `0400`, and backed up together with the `eleva-keys` volume. Never commit them.
 - [ ] **Experimental disclaimer:** Clearly communicate to all testnet users that this is an experimental research testnet with zero real monetary value, all of whose validators are operated from a single host.
 

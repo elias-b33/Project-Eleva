@@ -66,6 +66,9 @@ pub enum StorageError {
     #[error("finality proof of {actual} bytes exceeds the {max}-byte limit")]
     FinalityProofTooLarge { actual: usize, max: usize },
 
-    #[error("state carries {0} which this storage schema cannot persist; refusing to commit")]
-    UnpersistableState(String),
+    #[error("snapshot digest mismatch: expected {expected}, actual {actual}")]
+    SnapshotDigestMismatch { expected: Hash384, actual: Hash384 },
+
+    #[error("invalid state snapshot: {0}")]
+    InvalidSnapshot(String),
 }

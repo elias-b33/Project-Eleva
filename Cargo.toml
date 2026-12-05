@@ -15,7 +15,7 @@ members = [
 exclude = ["fuzz", "apps/wallet/src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0 OR MIT"
@@ -32,9 +32,14 @@ eleva-rpc = { path = "crates/eleva-rpc" }
 eleva-node = { path = "crates/eleva-node" }
 
 # Pinned Post-Quantum & Standard Cryptography
+fips203 = "=0.5.0"
 fips204 = "=0.5.0"
 fips205 = "=0.5.0"
 ml-dsa = "=0.1.2"
+ml-kem = "=0.3.4"
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa87"] }
+x25519-dalek = { version = "=3.0.0", features = ["getrandom", "zeroize"] }
+subtle = "=2.6.1"
 sha2 = "=0.11.3"
 hkdf = "=0.13.0"
 argon2 = "=0.6.0"
@@ -64,10 +69,19 @@ proptest = "=1.12.0"
 criterion = "=0.8.2"
 sysinfo = "=0.40.5"
 
+[profile.dev.package.fips203]
+opt-level = 3
+
 [profile.dev.package.fips204]
 opt-level = 3
 
 [profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.libcrux-ml-dsa]
+opt-level = 3
+
+[profile.dev.package.ml-kem]
 opt-level = 3
 
 [profile.dev.package.sha2]

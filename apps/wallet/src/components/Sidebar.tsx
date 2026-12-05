@@ -3,14 +3,20 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Check,
+  Clock,
   LayoutDashboard,
   Lock,
   Plus,
   Server,
   Shield,
   ShieldCheck,
+  WifiOff,
 } from "lucide-react";
-import { truncateMiddle } from "../api";
+import {
+  formatAutoLockShort,
+  formatIdleRemaining,
+  truncateMiddle,
+} from "../api";
 import type {
   AccountStateResponse,
   ActiveTab,
@@ -138,6 +144,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <ArrowDownLeft size={16} />
           Receive
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activeTab === "airgap" ? "active" : ""}`}
+          onClick={() => onSelectTab("airgap")}
+        >
+          <WifiOff size={16} />
+          Air-Gap Signer
         </button>
         <button
           type="button"
@@ -270,6 +284,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Lock Wallet */}
       <div className="sidebar-footer">
+        <button
+          type="button"
+          className="auto-lock-badge"
+          onClick={() => onSelectTab("security")}
+          title="Configure Rust-enforced idle auto-lock timeout in Backup & Security"
+        >
+          <span className="row-start gap-xs">
+            <Clock size={12} className="text-cyan" />
+            <span>Auto-lock: {formatAutoLockShort(status.auto_lock_secs)}</span>
+          </span>
+          {status.idle_remaining_secs !== null && (
+            <span className="mono text-xxs muted">
+              {formatIdleRemaining(status.idle_remaining_secs)}
+            </span>
+          )}
+        </button>
         <button
           type="button"
           className="btn btn-danger-subtle w-full"

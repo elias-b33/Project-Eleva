@@ -44,6 +44,15 @@ x-eleva-common: &eleva-common
   restart: unless-stopped
   environment:
     RUST_LOG: ${RUST_LOG:-info}
+    # Caddy (fixed address 172.28.0.20 below) is the only reverse proxy. elevad trusts the
+    # X-Forwarded-For header only from this address, so per-client RPC budgets apply to the
+    # real client IP instead of every user sharing Caddy's budget. Keep it in sync with
+    # caddy's ipv4_address; never list a range that untrusted clients can connect from.
+    ELEVA_RPC_TRUSTED_PROXIES: 172.28.0.20
+    # Browser origins allowed to send write requests (POST: tx submit, faucet), e.g. your
+    # hosted explorer's https:// URL. Comma-separated; empty = loopback origins only. Reads
+    # are open to every origin. Set it in deploy/.env.
+    ELEVA_RPC_CORS_ORIGINS: ${ELEVA_RPC_CORS_ORIGINS:-}
   mem_limit: 768m
   cpus: 0.75
   logging: *default-logging
@@ -289,7 +298,9 @@ services:
       retries: 5
       start_period: 10s
     networks:
-      - eleva-testnet
+      eleva-testnet:
+        # Fixed so the nodes can trust exactly this address in ELEVA_RPC_TRUSTED_PROXIES.
+        ipv4_address: 172.28.0.20
 
 networks:
   eleva-testnet:

@@ -114,15 +114,28 @@ async fn rejected_gossip_is_not_forwarded_and_accepted_gossip_is() {
     let chain_id = Network::Testnet.chain_id();
     let tcp: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
 
-    let (a, mut a_rx) = spawn_p2p(P2pConfig::new(chain_id, vec![tcp.clone()], vec![])).unwrap();
+    let (a, mut a_rx) = spawn_p2p(
+        P2pConfig::new(chain_id, vec![tcp.clone()], vec![]).with_max_peer_strikes(1),
+    )
+    .unwrap();
     let mut b_cfg = P2pConfig::new(chain_id, vec![tcp.clone()], vec![]);
     b_cfg.application_validation = true;
     let (b, mut b_streams) = spawn_p2p_prioritized(b_cfg, Arc::new(AtomicUsize::new(0))).unwrap();
-    let (c, mut c_rx) = spawn_p2p(P2pConfig::new(chain_id, vec![tcp], vec![])).unwrap();
+    let (c, mut c_rx) =
+        spawn_p2p(P2pConfig::new(chain_id, vec![tcp], vec![]).with_max_peer_strikes(1)).unwrap();
 
     let _ = listen_addr(&mut a_rx).await;
     let b_addr = listen_addr(&mut b_streams.priority).await;
     let _ = listen_addr(&mut c_rx).await;
+    // Kademlia discovery would otherwise let A and C find and dial each other through B's
+    // routing table. The test needs the line topology A - B - C, so A and C block each other
+    // at the connection layer (one strike = ban) before any connection exists.
+    a.report_peer_misbehavior(c.local_peer_id(), "test topology: keep A and C apart")
+        .await
+        .unwrap();
+    c.report_peer_misbehavior(a.local_peer_id(), "test topology: keep A and C apart")
+        .await
+        .unwrap();
     a.dial(b_addr.clone()).await.unwrap();
     c.dial(b_addr).await.unwrap();
     wait_ready(

@@ -9,7 +9,7 @@ license.workspace = true
 eleva-crypto = { workspace = true }
 eleva-core = { workspace = true }
 eleva-consensus = { workspace = true }
-libp2p = { workspace = true }
+libp2p = { workspace = true, features = ["kad"] }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 tracing = { workspace = true }

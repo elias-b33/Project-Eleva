@@ -17,11 +17,13 @@ pub mod vault;
 
 use crate::rpc::{ElevaRpcClient, RpcFaucetResponse};
 use crate::vault::{
-    AccountStateResponse, CreateWalletResponse, EncryptedBackupResponse, PublicAccountInfo,
-    SubmitTransferResult, TransferConfirmationPreview, VAULT_FILENAME, WalletManager, WalletStatus,
-    parse_wallet_network,
+    AccountStateResponse, AirGapSigningPreview, CreateWalletResponse, EncryptedBackupResponse, PublicAccountInfo,
+    SubmitTransferResult, TransferConfirmationPreview, VAULT_FILENAME, VerifiedAirGapSummary,
+    WalletManager, WalletStatus, parse_wallet_network,
 };
-use eleva_core::format_elv;
+use eleva_core::{
+    SignedBroadcastPackage, UnsignedSigningPackage, WatchOnlyAccount, format_elv,
+};
 use std::sync::Arc;
 use tauri::{Manager, State};
 use zeroize::Zeroizing;
@@ -90,6 +92,19 @@ async fn unlock_wallet(
 #[tauri::command]
 fn lock_wallet(state: State<'_, AppState>) -> Result<WalletStatus, String> {
     state.wallet.lock_wallet().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_auto_lock_timeout(state: State<'_, AppState>, secs: u64) -> Result<WalletStatus, String> {
+    state
+        .wallet
+        .set_auto_lock_timeout(secs)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn touch_wallet_activity(state: State<'_, AppState>) -> Result<WalletStatus, String> {
+    state.wallet.touch_activity().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -269,6 +284,128 @@ async fn request_faucet(
         .await
 }
 
+#[tauri::command]
+fn export_watch_only_account(
+    state: State<'_, AppState>,
+    account_index: u32,
+) -> Result<WatchOnlyAccount, String> {
+    state
+        .wallet
+        .export_watch_only_account(account_index)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn prepare_unsigned_airgap_tx(
+    state: State<'_, AppState>,
+    from_address: String,
+    to_address: String,
+    amount_elv: String,
+    fee_elv: String,
+    nonce: u64,
+    memo: String,
+) -> Result<UnsignedSigningPackage, String> {
+    state
+        .wallet
+        .prepare_unsigned_airgap_tx(
+            &from_address,
+            &to_address,
+            &amount_elv,
+            &fee_elv,
+            nonce,
+            &memo,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn inspect_unsigned_airgap_package(
+    state: State<'_, AppState>,
+    package_json: String,
+) -> Result<UnsignedSigningPackage, String> {
+    state
+        .wallet
+        .inspect_unsigned_airgap_package(&package_json)
+        .map_err(|e| e.to_string())
+}
+
+/// Verifies an unsigned air-gap package and stores it as a backend-held signing preview bound
+/// to `account_index`; signing accepts only the returned `preview_id`.
+#[tauri::command]
+fn preview_airgap_signature(
+    state: State<'_, AppState>,
+    package_json: String,
+    account_index: u32,
+) -> Result<AirGapSigningPreview, String> {
+    state
+        .wallet
+        .preview_airgap_signature(&package_json, account_index)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sign_airgap_package_offline(
+    state: State<'_, AppState>,
+    preview_id: String,
+) -> Result<SignedBroadcastPackage, String> {
+    let wallet = Arc::clone(&state.wallet);
+    tokio::task::spawn_blocking(move || wallet.sign_airgap_package_offline(&preview_id))
+    .await
+    .map_err(|e| format!("offline signing worker failed: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn verify_signed_airgap_package(
+    state: State<'_, AppState>,
+    signed_json: String,
+    unsigned_json_opt: Option<String>,
+) -> Result<VerifiedAirGapSummary, String> {
+    state
+        .wallet
+        .verify_signed_airgap_package(&signed_json, unsigned_json_opt.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn broadcast_signed_airgap_package(
+    state: State<'_, AppState>,
+    signed_json: String,
+    unsigned_json_opt: Option<String>,
+) -> Result<SubmitTransferResult, String> {
+    let summary = state
+        .wallet
+        .verify_signed_airgap_package(&signed_json, unsigned_json_opt.as_deref())
+        .map_err(|e| e.to_string())?;
+    let (wallet_network, rpc_url) = state.wallet.rpc_context().map_err(|e| e.to_string())?;
+    if summary.network != wallet_network {
+        return Err(format!(
+            "Signed package targets {:?} ({}1...) while wallet RPC is configured for {:?} ({}1...)",
+            summary.network,
+            summary.network.hrp_str(),
+            wallet_network,
+            wallet_network.hrp_str()
+        ));
+    }
+
+    let submitted = state
+        .rpc
+        .submit_raw_tx(&rpc_url, summary.raw_tx_hex)
+        .await?;
+
+    Ok(SubmitTransferResult {
+        tx_id: submitted.tx_id,
+        status: submitted.status,
+        block_height: submitted.block_height,
+        encoded_bytes: submitted.encoded_bytes,
+        sender: summary.sender,
+        recipient: summary.recipient,
+        amount_elv: summary.amount_elv,
+        fee_elv: summary.fee_elv,
+        nonce: summary.nonce,
+    })
+}
+
 /// Launches the Tauri v2 desktop wallet runtime.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -292,6 +429,8 @@ pub fn run() {
             recover_wallet,
             unlock_wallet,
             lock_wallet,
+            set_auto_lock_timeout,
+            touch_wallet_activity,
             add_account,
             set_network,
             export_encrypted_backup,
@@ -299,6 +438,13 @@ pub fn run() {
             sign_and_send_transfer,
             fetch_account_state,
             request_faucet,
+            export_watch_only_account,
+            prepare_unsigned_airgap_tx,
+            inspect_unsigned_airgap_package,
+            preview_airgap_signature,
+            sign_airgap_package_offline,
+            verify_signed_airgap_package,
+            broadcast_signed_airgap_package,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Eleva Desktop Wallet");

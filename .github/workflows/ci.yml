@@ -57,6 +57,12 @@ jobs:
       - name: Run Anti-Rugpull Vesting & Hybrid ML-DSA-87 + SLH-DSA Vault demo
         run: cargo run --release --bin eleva-cli -- demo-vault
 
+      - name: Run Air-Gapped Cold-Signing & Dual-Device Hybrid Vault demo
+        run: cargo run --release --bin eleva-cli -- airgap-demo
+
+      - name: Run 3-Way ML-DSA-87 / 2-Way ML-KEM-1024 Differential & Side-Channel Tests (release)
+        run: cargo test --release -p eleva-crypto --test side_channel_and_kat
+
   tauri-wallet:
     name: Tauri v2 Desktop Wallet (UI + Rust Vault Tests)
     runs-on: ubuntu-latest

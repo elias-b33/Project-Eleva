@@ -940,3 +940,292 @@ async fn block_pagination_not_found_and_active_peers_handle() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(status.active_peers, 4);
 }
+
+#[tokio::test]
+async fn vesting_hybrid_vault_and_staking_rest_and_jsonrpc_endpoints() {
+    use eleva_core::{StakingConfig, VestingSchedule, produce_block};
+    use eleva_rpc::{HybridVaultDto, StakingOverviewDto, VestingDto};
+    use eleva_storage::LedgerStore;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("extended_rpc.redb");
+    let store = RedbLedgerStore::open_or_create(&db_path).expect("open redb");
+
+    let validator_kp = KeyPair::from_seed(SignatureAlgorithm::MlDsa87, &[0x31; 32]).unwrap();
+    let val2_kp = KeyPair::from_seed(SignatureAlgorithm::MlDsa87, &[0x32; 32]).unwrap();
+    let founder_kp = KeyPair::from_seed(SignatureAlgorithm::MlDsa87, &[0x33; 32]).unwrap();
+    let alice_kp = KeyPair::from_seed(SignatureAlgorithm::MlDsa87, &[0x34; 32]).unwrap();
+    let slh_kp = KeyPair::from_seed(SignatureAlgorithm::SlhDsaSha2_256s, &[0x35; 32]).unwrap();
+
+    let val1_addr = Address::from_public_key(validator_kp.public_key());
+    let val2_addr = Address::from_public_key(val2_kp.public_key());
+    let founder_addr = Address::from_public_key(founder_kp.public_key());
+    let alice_addr = Address::from_public_key(alice_kp.public_key());
+    let slh_addr = Address::from_public_key(slh_kp.public_key());
+
+    let val_alloc = 200_000 * BASE_UNITS_PER_ELV;
+    let founder_alloc = 500_000 * BASE_UNITS_PER_ELV;
+    let alice_alloc = MAX_SUPPLY_ATOMIC - 2 * val_alloc - founder_alloc;
+
+    let genesis = GenesisConfig {
+        chain_id: Network::Devnet.chain_id(),
+        timestamp_ms: now_ms(),
+        min_tx_fee: DEFAULT_MIN_TX_FEE,
+        allocations: vec![
+            GenesisAllocation {
+                address: val1_addr,
+                amount: val_alloc,
+                label: "val1".into(),
+            },
+            GenesisAllocation {
+                address: val2_addr,
+                amount: val_alloc,
+                label: "val2".into(),
+            },
+            GenesisAllocation {
+                address: founder_addr,
+                amount: founder_alloc,
+                label: "founder".into(),
+            },
+            GenesisAllocation {
+                address: alice_addr,
+                amount: alice_alloc,
+                label: "alice".into(),
+            },
+        ],
+    };
+
+    let (genesis_block, genesis_state) = genesis.build_genesis().unwrap();
+    store
+        .commit_genesis(&genesis_block, &genesis_state, genesis.min_tx_fee)
+        .unwrap();
+
+    // Build persisted height-1 state containing a vesting schedule, a dual-signed Hybrid Quantum Vault,
+    // and 2 active PoS validators with delegation.
+    let mut state1 = genesis_state;
+    state1.staking.config = StakingConfig {
+        min_validator_stake: 50_000 * BASE_UNITS_PER_ELV,
+        unbonding_blocks: 25,
+        equivocation_slash_bps: 2_000,
+    };
+    state1
+        .register_vesting_schedule(VestingSchedule {
+            beneficiary: founder_addr,
+            total_locked: 400_000 * BASE_UNITS_PER_ELV,
+            start_height: 0,
+            cliff_height: 10,
+            end_height: 100,
+        })
+        .unwrap();
+    let vault_id = state1
+        .create_hybrid_vault(
+            alice_addr,
+            alice_addr,
+            slh_addr,
+            75_000 * BASE_UNITS_PER_ELV,
+            5,
+            1,
+        )
+        .unwrap();
+    state1
+        .stake_as_validator(val1_addr, validator_kp.public_key(), 100_000 * BASE_UNITS_PER_ELV, 1)
+        .unwrap();
+    state1
+        .stake_as_validator(val2_addr, val2_kp.public_key(), 80_000 * BASE_UNITS_PER_ELV, 1)
+        .unwrap();
+    state1
+        .delegate_stake(alice_addr, val1_addr, 20_000 * BASE_UNITS_PER_ELV, 1)
+        .unwrap();
+
+    let chain_cfg = eleva_core::ChainConfig {
+        chain_id: genesis.chain_id,
+        min_tx_fee: genesis.min_tx_fee,
+    };
+    let (block1, committed_state) = produce_block(
+        &genesis_block.header,
+        &state1,
+        vec![],
+        &validator_kp,
+        genesis.timestamp_ms + 1_000,
+        &chain_cfg,
+    )
+    .unwrap();
+    store.commit_block(&block1, &committed_state).unwrap();
+
+    let engine =
+        SingleNodeEngine::initialize_or_load(store, &genesis, validator_kp.clone()).unwrap();
+    let service = RpcService::new(engine, RpcConfig::new(Network::Devnet), None).unwrap();
+    let app = build_router(service);
+
+    let founder_bech32m = founder_addr.to_bech32m(Network::Devnet).unwrap();
+    let alice_bech32m = alice_addr.to_bech32m(Network::Devnet).unwrap();
+    let slh_bech32m = slh_addr.to_bech32m(Network::Devnet).unwrap();
+    let vault_id_hex = vault_id.to_hex();
+
+    // 1. GET /api/v1/vesting/{address} (height=1 < cliff=10 -> 0 vested, 400k locked, 100k spendable)
+    let (st, vest): (StatusCode, VestingDto) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/vesting/{founder_bech32m}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vest.beneficiary_bech32m, founder_bech32m);
+    assert_eq!(vest.total_locked_atomic, 400_000 * BASE_UNITS_PER_ELV);
+    assert_eq!(vest.vested_atomic, 0);
+    assert_eq!(vest.remaining_locked_atomic, 400_000 * BASE_UNITS_PER_ELV);
+    assert_eq!(vest.spendable_atomic, 100_000 * BASE_UNITS_PER_ELV);
+    assert_eq!(vest.cliff_height, 10);
+    assert_eq!(vest.end_height, 100);
+    assert_eq!(vest.current_height, 1);
+
+    // Unvested address -> 404 Not Found
+    let (st, _): (StatusCode, ErrorEnvelope) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/vesting/{alice_bech32m}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 2. GET /api/v1/vaults & GET /api/v1/vaults/{id}
+    let (st, vaults): (StatusCode, Vec<HybridVaultDto>) =
+        send_json(&app, Method::GET, "/api/v1/vaults", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vaults.len(), 1);
+    assert_eq!(vaults[0].vault_id, vault_id_hex);
+    assert_eq!(vaults[0].primary_mldsa_bech32m, alice_bech32m);
+    assert_eq!(vaults[0].secondary_slhdsa_bech32m, slh_bech32m);
+    assert_eq!(vaults[0].balance_atomic, 75_000 * BASE_UNITS_PER_ELV);
+    assert_eq!(vaults[0].unlock_height, 5);
+    assert!(!vaults[0].is_unlocked);
+
+    let (st, single_vault): (StatusCode, HybridVaultDto) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/vaults/{vault_id_hex}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(single_vault, vaults[0]);
+
+    let missing_vault_id = "11".repeat(48);
+    let (st, _): (StatusCode, ErrorEnvelope) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/vaults/{missing_vault_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 3. GET /api/v1/staking
+    let (st, staking): (StatusCode, StakingOverviewDto) =
+        send_json(&app, Method::GET, "/api/v1/staking", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(staking.active_validator_count, 2);
+    assert_eq!(staking.min_validator_stake_atomic, 50_000 * BASE_UNITS_PER_ELV);
+    assert_eq!(staking.unbonding_blocks, 25);
+    assert_eq!(staking.equivocation_slash_bps, 2_000);
+    assert_eq!(staking.total_staked_atomic, 200_000 * BASE_UNITS_PER_ELV);
+    assert_eq!(staking.validators.len(), 2);
+
+    // 4. Verify matching JSON-RPC 2.0 methods: eleva_getVesting, eleva_getVaults, eleva_getVault, eleva_getStaking
+    let (st, r_vest): (StatusCode, JsonRpcResponse) = send_json(
+        &app,
+        Method::POST,
+        "/rpc",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "eleva_getVesting",
+            "params": [founder_bech32m]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rpc_vest: VestingDto = serde_json::from_value(r_vest.result.unwrap()).unwrap();
+    assert_eq!(rpc_vest, vest);
+
+    let (st, r_vaults): (StatusCode, JsonRpcResponse) = send_json(
+        &app,
+        Method::POST,
+        "/rpc",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "eleva_getVaults"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rpc_vaults: Vec<HybridVaultDto> = serde_json::from_value(r_vaults.result.unwrap()).unwrap();
+    assert_eq!(rpc_vaults, vaults);
+
+    let (st, r_vault): (StatusCode, JsonRpcResponse) = send_json(
+        &app,
+        Method::POST,
+        "/rpc",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "eleva_getVault",
+            "params": { "vault_id": vault_id_hex }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rpc_vault: HybridVaultDto = serde_json::from_value(r_vault.result.unwrap()).unwrap();
+    assert_eq!(rpc_vault, single_vault);
+
+    let (st, r_staking): (StatusCode, JsonRpcResponse) = send_json(
+        &app,
+        Method::POST,
+        "/rpc",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "eleva_getStaking"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rpc_staking: StakingOverviewDto = serde_json::from_value(r_staking.result.unwrap()).unwrap();
+    assert_eq!(rpc_staking, staking);
+
+    // 5. The listings are paginated and capped like the other list endpoints: a page narrows the
+    //    returned records, while the staking totals still cover every validator.
+    assert_eq!(staking.validator_count, 2);
+    let (st, page): (StatusCode, StakingOverviewDto) =
+        send_json(&app, Method::GET, "/api/v1/staking?limit=1&offset=1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(page.validators.len(), 1);
+    assert_eq!(page.validators[0], staking.validators[1]);
+    assert_eq!(page.validator_count, 2);
+    assert_eq!(page.total_staked_atomic, staking.total_staked_atomic);
+    assert_eq!(page.active_validator_count, staking.active_validator_count);
+
+    let (st, past_end): (StatusCode, Vec<HybridVaultDto>) =
+        send_json(&app, Method::GET, "/api/v1/vaults?offset=1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(past_end.is_empty());
+
+    let (st, r_empty): (StatusCode, JsonRpcResponse) = send_json(
+        &app,
+        Method::POST,
+        "/rpc",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "eleva_getVaults",
+            "params": { "limit": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rpc_empty: Vec<HybridVaultDto> = serde_json::from_value(r_empty.result.unwrap()).unwrap();
+    assert!(rpc_empty.is_empty());
+}

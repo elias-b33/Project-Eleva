@@ -965,6 +965,10 @@ pub struct TendermintEngine<S: LedgerStore> {
     prevotes: HashMap<u32, BTreeMap<Address, Vote>>,
     precommits: HashMap<u32, BTreeMap<Address, Vote>>,
 
+    // Optional epoch-based PoS validator-set rotation interval (QCs are NOT cached here: they are
+    // stored atomically with their blocks in `LedgerStore` and read back from there).
+    epoch_length: Option<u64>,
+
     // Anti-self-equivocation guard, optional crash-safe WAL & captured Byzantine evidence
     own_signed_votes: SignedVoteMap,
     own_proposals: HashMap<(u64, u32), Proposal>,
@@ -1094,6 +1098,7 @@ impl<S: LedgerStore> TendermintEngine<S> {
             blocks_by_hash: HashMap::new(),
             prevotes: HashMap::new(),
             precommits: HashMap::new(),
+            epoch_length: None,
             own_signed_votes: HashMap::new(),
             own_proposals: HashMap::new(),
             wal,
@@ -1328,6 +1333,25 @@ impl<S: LedgerStore> TendermintEngine<S> {
             }
         }
         out
+    }
+
+    /// Loads the finalized ML-DSA-87 [`QuorumCertificate`] for `height` from durable storage
+    /// (the QC committed atomically with its block). Same as [`Self::qc_for_height`]; there is no
+    /// separate in-memory QC cache, so the result is identical before and after a restart.
+    pub fn load_qc_for_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<QuorumCertificate>, ConsensusError> {
+        load_stored_qc(&self.store, height)
+    }
+
+    /// Enables dynamic epoch-based Proof-of-Stake validator set rotation every `epoch_length` blocks.
+    pub fn set_epoch_length(&mut self, epoch_length: Option<u64>) {
+        self.epoch_length = epoch_length.filter(|&e| e > 0);
+    }
+
+    pub const fn epoch_length(&self) -> Option<u64> {
+        self.epoch_length
     }
 
     /// Starts `round` at current `height`. If this validator is the round proposer, produces
@@ -2069,6 +2093,16 @@ impl<S: LedgerStore> TendermintEngine<S> {
     }
 
     fn advance_height(&mut self, next_height: u64) -> Result<(), ConsensusError> {
+        let completed_height = next_height.saturating_sub(1);
+        if let Some(epoch) = self.epoch_length
+            && epoch > 0
+            && completed_height > 0
+            && completed_height.is_multiple_of(epoch)
+            && let Ok(world_state) = self.store.load_world_state()
+            && let Ok(rotated) = validator_set_from_pos_state(&world_state)
+        {
+            self.validators = rotated;
+        }
         self.height = next_height;
         self.round = 0;
         self.step = BftStep::Propose;

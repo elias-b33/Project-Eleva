@@ -8,8 +8,9 @@ pub mod service;
 
 pub use dto::{
     AccountDto, BlockDetailDto, BlockSummaryDto, ChainEvent, FaucetRequest, FaucetResponse,
-    HealthDto, JsonRpcErrorObject, JsonRpcRequest, JsonRpcResponse, MempoolDto, NetworkStatusDto,
-    SubmitTxRequest, SubmitTxResponse, TransactionDto,
+    HealthDto, HybridVaultDto, JsonRpcErrorObject, JsonRpcRequest, JsonRpcResponse, MempoolDto,
+    NetworkStatusDto, StakingOverviewDto, SubmitTxRequest, SubmitTxResponse, TransactionDto,
+    ValidatorStakeDto, VestingDto,
 };
 pub use error::{
     ErrorBody, ErrorEnvelope, JSONRPC_FAUCET_DISABLED, JSONRPC_FORBIDDEN, JSONRPC_INTERNAL_ERROR,

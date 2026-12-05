@@ -10,8 +10,11 @@ default = ["slh-dsa"]
 slh-dsa = ["dep:fips205"]
 
 [dependencies]
+fips203 = { workspace = true }
 fips204 = { workspace = true }
 fips205 = { workspace = true, optional = true }
+x25519-dalek = { workspace = true }
+subtle = { workspace = true }
 sha2 = { workspace = true }
 hkdf = { workspace = true }
 argon2 = { workspace = true }
@@ -27,4 +30,6 @@ hex = { workspace = true }
 
 [dev-dependencies]
 ml-dsa = { workspace = true }
+ml-kem = { workspace = true }
+libcrux-ml-dsa = { workspace = true }
 tempfile = { workspace = true }

@@ -1,15 +1,19 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eleva_core::{
-    BASE_UNITS_PER_ELV, CanonicalCodec, DEFAULT_MIN_TX_FEE, GenesisAllocation, GenesisConfig,
-    HybridVaultWithdrawal, MAX_SUPPLY_ATOMIC, UnsignedTransaction, UnsignedVaultWithdrawal,
-    VestingSchedule, format_elv, parse_elv,
+    BASE_UNITS_PER_ELV, CanonicalCodec, DEFAULT_MIN_TX_FEE, Encoder, GenesisAllocation,
+    GenesisConfig, HybridVaultWithdrawal, MAX_SUPPLY_ATOMIC, SignedBroadcastPackage,
+    UnsignedSigningPackage, UnsignedTransaction, UnsignedVaultAirGapPackage,
+    UnsignedVaultWithdrawal, VaultPartialSignature, VestingSchedule, WatchOnlyAccount,
+    combine_vault_offline_signatures, format_elv, parse_elv,
 };
 use eleva_crypto::{
     Address, EncryptedKeystore, HdWallet, KdfParams, KeyPair, Network, SignatureAlgorithm,
+    tagged_hash,
 };
 use eleva_node::{ElevaNode, NodeConfig, current_unix_ms};
 use secrets::PasswordSource;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -121,14 +125,105 @@ enum Command {
     /// Run a live post-quantum security showcase of Protocol-Enforced Anti-Rugpull Vesting Locks
     /// and Native Hybrid Quantum Vaults (dual ML-DSA-87 + SLH-DSA-SHA2-256s signatures).
     DemoVault,
+    /// Export a public Watch-Only Account JSON file from an encrypted keystore (zero secrets).
+    ///
+    /// The keystore password is read from --password-file, --password-env or an interactive
+    /// prompt (--password still works but exposes the password in the process list).
+    AirgapWatchExport {
+        #[arg(long)]
+        keystore: PathBuf,
+        /// Read the keystore password from this file (first line; keep it chmod 600).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        /// Read the keystore password from this environment variable.
+        #[arg(long)]
+        password_env: Option<String>,
+        /// INSECURE: password as a literal argument (visible to other local users).
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Prepare an unsigned air-gap signing package on an online watch-only host (zero private keys).
+    AirgapPrepare {
+        /// Optional verified Watch-Only Account JSON file (recommended).
+        #[arg(long)]
+        watch_account: Option<PathBuf>,
+        /// Sender Bech32m address (required if --watch-account is omitted).
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        amount: String,
+        #[arg(long, default_value = "0.0001")]
+        fee: String,
+        #[arg(long)]
+        nonce: u64,
+        #[arg(long, default_value = "")]
+        memo: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Sign an unsigned air-gap package 100% offline using a local encrypted keystore.
+    ///
+    /// The verified transaction is printed for review before the keystore password is read
+    /// (--password-file, --password-env or an interactive prompt; --password is insecure).
+    AirgapSign {
+        #[arg(long)]
+        unsigned: PathBuf,
+        #[arg(long)]
+        keystore: PathBuf,
+        /// Read the keystore password from this file (first line; keep it chmod 600).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        /// Read the keystore password from this environment variable.
+        #[arg(long)]
+        password_env: Option<String>,
+        /// INSECURE: password as a literal argument (visible to other local users).
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a signed air-gap broadcast package (optionally cross-checking against the unsigned package).
+    AirgapVerify {
+        #[arg(long)]
+        signed: PathBuf,
+        #[arg(long)]
+        unsigned: Option<PathBuf>,
+    },
+    /// Run a live zero-mock demonstration of Air-Gapped Cold Signing, Compromised Hot-Host
+    /// Deception Rejection, and Dual-Device Hybrid Quantum Vault (ML-DSA-87 + SLH-DSA) Co-Signing.
+    AirgapDemo,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    // Windows defaults the main thread stack to 1 MiB, which NIST FIPS 205 (SLH-DSA-256s)
+    // signing can exceed in debug builds; run CLI execution with an 8 MiB stack.
+    let handle = match std::thread::Builder::new()
+        .name("eleva-cli".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run(cli).map_err(|e| e.to_string()))
+    {
+        Ok(h) => h,
         Err(err) => {
+            eprintln!("error: failed to spawn CLI runtime thread: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match handle.join() {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(err)) => {
             eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+        Err(_) => {
+            eprintln!("error: CLI thread panicked unexpectedly");
             ExitCode::FAILURE
         }
     }
@@ -267,7 +362,493 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::DemoM2 { data_dir } => run_demo_m2(data_dir),
         Command::DemoVault => run_demo_vault(),
+        Command::AirgapWatchExport {
+            keystore,
+            password_file,
+            password_env,
+            password,
+            out,
+            label,
+        } => run_airgap_watch_export(
+            keystore,
+            PasswordSource {
+                flag: "--password",
+                literal: password,
+                file: password_file,
+                env: password_env,
+            },
+            out,
+            label,
+        ),
+        Command::AirgapPrepare {
+            watch_account,
+            from,
+            to,
+            amount,
+            fee,
+            nonce,
+            memo,
+            out,
+        } => run_airgap_prepare(watch_account, from, to, amount, fee, nonce, memo, out),
+        Command::AirgapSign {
+            unsigned,
+            keystore,
+            password_file,
+            password_env,
+            password,
+            out,
+        } => run_airgap_sign(
+            unsigned,
+            keystore,
+            PasswordSource {
+                flag: "--password",
+                literal: password,
+                file: password_file,
+                env: password_env,
+            },
+            out,
+        ),
+        Command::AirgapVerify { signed, unsigned } => run_airgap_verify(signed, unsigned),
+        Command::AirgapDemo => run_airgap_demo(),
     }
+}
+
+fn write_json_file(path: &Path, json: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, json)?;
+    Ok(())
+}
+
+fn run_airgap_watch_export(
+    keystore: PathBuf,
+    password: PasswordSource,
+    out: PathBuf,
+    label: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ks = EncryptedKeystore::load_from_file(&keystore)?;
+    let password = password.resolve("Keystore password: ", false)?;
+    let kp = ks.decrypt_keypair(&password)?;
+    let watch_label = label.unwrap_or_else(|| ks.label.clone());
+    let watch = WatchOnlyAccount::from_public_key(kp.public_key(), ks.network, watch_label)?;
+    // Immediately drop and zeroize decrypted secret key material.
+    drop(kp);
+
+    let (_addr, pk) = watch.verify()?;
+    let json = watch.to_json_pretty()?;
+    write_json_file(&out, &json)?;
+
+    println!("Exported Watch-Only Account (ZERO secret material)");
+    println!("  format      : {}", watch.format);
+    println!("  label       : {}", watch.label);
+    println!("  network     : {:?}", watch.network);
+    println!("  address     : {}", watch.address_bech32m);
+    println!("  algorithm   : {}", watch.algorithm.name());
+    println!("  pubkey_size : {} bytes", pk.as_bytes().len());
+    println!("  checksum    : {}", watch.checksum_sha384);
+    println!("  out_file    : {}", out.display());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_airgap_prepare(
+    watch_account: Option<PathBuf>,
+    from: Option<String>,
+    to: String,
+    amount: String,
+    fee: String,
+    nonce: u64,
+    memo: String,
+    out: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (network, sender_addr, alg) = match (watch_account, from) {
+        (Some(watch_path), maybe_from) => {
+            let raw = fs::read_to_string(&watch_path)?;
+            let watch: WatchOnlyAccount = serde_json::from_str(&raw)?;
+            let (addr, pk) = watch.verify()?;
+            if let Some(from_str) = maybe_from {
+                let (from_net, from_addr) = Address::from_bech32m(from_str.trim())?;
+                if from_net != watch.network || from_addr != addr {
+                    return Err(
+                        "supplied --from address does not match verified --watch-account".into(),
+                    );
+                }
+            }
+            (watch.network, addr, pk.algorithm())
+        }
+        (None, Some(from_str)) => {
+            let (net, addr) = Address::from_bech32m(from_str.trim())?;
+            let alg = addr.algorithm()?;
+            (net, addr, alg)
+        }
+        (None, None) => {
+            return Err("provide either --watch-account <file> or --from <bech32m-address>".into());
+        }
+    };
+
+    let (dest_net, recipient_addr) = Address::from_bech32m(to.trim())?;
+    if dest_net != network {
+        return Err(format!(
+            "recipient network {:?} does not match sender network {:?}",
+            dest_net, network
+        )
+        .into());
+    }
+
+    let amount_atomic = parse_elv(&amount)?;
+    let fee_atomic = parse_elv(&fee)?;
+    let unsigned = UnsignedTransaction::new_transfer(
+        network.chain_id(),
+        sender_addr,
+        recipient_addr,
+        amount_atomic,
+        fee_atomic,
+        nonce,
+        memo.into_bytes(),
+        alg,
+    )?;
+
+    let pkg = UnsignedSigningPackage::from_unsigned_tx(&unsigned, network)?;
+    pkg.verify_and_extract()?;
+    let json = pkg.to_json_pretty()?;
+    write_json_file(&out, &json)?;
+
+    println!("Prepared Unsigned Air-Gap Package (zero private keys accessed)");
+    println!("  format          : {}", pkg.format);
+    println!("  network         : {:?} (chain_id=0x{:016x})", pkg.network, pkg.chain_id);
+    println!("  sender          : {}", pkg.sender_bech32m);
+    println!("  recipient       : {}", pkg.recipient_bech32m);
+    println!("  amount          : {}", pkg.amount_elv);
+    println!("  fee             : {}", pkg.fee_elv);
+    println!("  nonce           : {}", pkg.nonce);
+    println!("  memo            : {}", if pkg.memo_utf8_lossy.is_empty() { "<empty>" } else { &pkg.memo_utf8_lossy });
+    println!("  algorithm       : {}", pkg.algorithm.name());
+    println!("  SAS Fingerprint : {}", pkg.sas_fingerprint);
+    println!("  signing_digest  : {}", pkg.signing_digest_sha384);
+    println!("  out_file        : {}", out.display());
+    println!("  NEXT STEP       : Transfer '{}' to your air-gapped signer and confirm SAS '{}'.", out.display(), pkg.sas_fingerprint);
+    Ok(())
+}
+
+fn run_airgap_sign(
+    unsigned_path: PathBuf,
+    keystore_path: PathBuf,
+    password: PasswordSource,
+    out: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(&unsigned_path)?;
+    let unsigned_pkg: UnsignedSigningPackage = serde_json::from_str(&raw)?;
+
+    // Fail-closed anti-deception & integrity check BEFORE decrypting any secret key.
+    let _verified_tx = unsigned_pkg.verify_and_extract()?;
+
+    println!("========================================================================");
+    println!("  OFFLINE COLD SIGNER — VERIFIED TRANSACTION REVIEW");
+    println!("========================================================================");
+    println!("  Network         : {:?} (0x{:016x})", unsigned_pkg.network, unsigned_pkg.chain_id);
+    println!("  Sender          : {}", unsigned_pkg.sender_bech32m);
+    println!("  Recipient       : {}", unsigned_pkg.recipient_bech32m);
+    println!("  Amount          : {}", unsigned_pkg.amount_elv);
+    println!("  Fee             : {}", unsigned_pkg.fee_elv);
+    println!("  Nonce           : {}", unsigned_pkg.nonce);
+    println!("  Memo            : {}", if unsigned_pkg.memo_utf8_lossy.is_empty() { "<empty>" } else { &unsigned_pkg.memo_utf8_lossy });
+    println!("  Algorithm       : {}", unsigned_pkg.algorithm.name());
+    println!("  SAS Fingerprint : {}", unsigned_pkg.sas_fingerprint);
+    println!("========================================================================");
+
+    let ks = EncryptedKeystore::load_from_file(&keystore_path)?;
+    // The password is read only after the verified transaction was shown for review.
+    let password = password.resolve("Keystore password (signs the transaction above): ", false)?;
+    let kp = ks.decrypt_keypair(&password)?;
+    let t0 = Instant::now();
+    let signed_pkg = SignedBroadcastPackage::sign_offline(&unsigned_pkg, &kp)?;
+    let sign_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // Immediately drop and zeroize ML-DSA-87 secret key material.
+    drop(kp);
+
+    let signed_tx = signed_pkg.verify_and_extract(Some(&unsigned_pkg))?;
+    let json = signed_pkg.to_json_pretty()?;
+    write_json_file(&out, &json)?;
+
+    println!("Signed Offline with {} ({:.2} ms) — Secret key zeroized.", unsigned_pkg.algorithm.name(), sign_ms);
+    println!("  tx_id           : {}", signed_pkg.tx_id);
+    println!("  SAS Fingerprint : {}", signed_pkg.sas_fingerprint);
+    println!("  signed_bytes    : {} bytes ECBE", signed_tx.encoded_size()?);
+    println!("  out_file        : {}", out.display());
+    Ok(())
+}
+
+fn run_airgap_verify(
+    signed_path: PathBuf,
+    unsigned_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let signed_raw = fs::read_to_string(&signed_path)?;
+    let signed_pkg: SignedBroadcastPackage = serde_json::from_str(&signed_raw)?;
+
+    let expected_unsigned = match unsigned_path {
+        Some(path) => {
+            let raw = fs::read_to_string(&path)?;
+            let pkg: UnsignedSigningPackage = serde_json::from_str(&raw)?;
+            Some(pkg)
+        }
+        None => None,
+    };
+
+    let tx = signed_pkg.verify_and_extract(expected_unsigned.as_ref())?;
+    let encoded_bytes = tx.encoded_size()?;
+
+    println!("Verified Signed Air-Gap Broadcast Package");
+    println!("  format          : {}", signed_pkg.format);
+    println!("  network         : {:?} (0x{:016x})", signed_pkg.network, signed_pkg.chain_id);
+    println!("  tx_id           : {}", signed_pkg.tx_id);
+    println!("  SAS Fingerprint : {}", signed_pkg.sas_fingerprint);
+    println!("  cross_checked   : {}", if expected_unsigned.is_some() { "YES (matched originating unsigned package)" } else { "NO (--unsigned not provided)" });
+    println!("  sender          : {}", tx.unsigned.sender.to_bech32m(signed_pkg.network)?);
+    println!("  recipient       : {}", tx.unsigned.recipient.to_bech32m(signed_pkg.network)?);
+    println!("  amount          : {}", format_elv(tx.unsigned.amount));
+    println!("  fee             : {}", format_elv(tx.unsigned.fee));
+    println!("  nonce           : {}", tx.unsigned.nonce);
+    println!("  algorithm       : {}", tx.unsigned.sig_alg.name());
+    println!("  encoded_bytes   : {encoded_bytes} bytes");
+    println!("  raw_tx_hex      : {}", signed_pkg.signed_ecbe_hex);
+    Ok(())
+}
+
+fn run_airgap_demo() -> Result<(), Box<dyn std::error::Error>> {
+    println!("========================================================================");
+    println!("  PROJECT ELEVA (ELV) — AIR-GAPPED COLD-SIGNING & DUAL-DEVICE VAULT DEMO");
+    println!("  Single-Key Cold Sign : ML-DSA-87 (NIST FIPS 204, 4,627 B sig)");
+    println!("  Hybrid Vault Signers : Cold #1 ML-DSA-87 + Cold #2 SLH-DSA-SHA2-256s");
+    println!("  Integrity & SAS      : SHA-384 + Canonical ECBE Anti-Deception Check");
+    println!("========================================================================\n");
+
+    let net = Network::Devnet;
+    let chain_id = net.chain_id();
+
+    let alice_cold_kp = KeyPair::generate(SignatureAlgorithm::MlDsa87)?;
+    let vault_slh_cold_kp = KeyPair::generate(SignatureAlgorithm::SlhDsaSha2_256s)?;
+    let bob_kp = KeyPair::generate(SignatureAlgorithm::MlDsa87)?;
+    let attacker_kp = KeyPair::generate(SignatureAlgorithm::MlDsa87)?;
+    let proposer_kp = KeyPair::generate(SignatureAlgorithm::MlDsa87)?;
+
+    let alice_addr = Address::from_public_key(alice_cold_kp.public_key());
+    let slh_addr = Address::from_public_key(vault_slh_cold_kp.public_key());
+    let bob_addr = Address::from_public_key(bob_kp.public_key());
+    let attacker_addr = Address::from_public_key(attacker_kp.public_key());
+    let proposer_addr = Address::from_public_key(proposer_kp.public_key());
+
+    let alice_initial = 5_000_000 * BASE_UNITS_PER_ELV;
+    let treasury_initial = MAX_SUPPLY_ATOMIC - alice_initial;
+    let genesis = GenesisConfig {
+        chain_id,
+        timestamp_ms: current_unix_ms(),
+        min_tx_fee: DEFAULT_MIN_TX_FEE,
+        allocations: vec![
+            GenesisAllocation {
+                address: alice_addr,
+                amount: alice_initial,
+                label: "Alice Air-Gapped Cold Treasury".into(),
+            },
+            GenesisAllocation {
+                address: proposer_addr,
+                amount: treasury_initial,
+                label: "Community Treasury".into(),
+            },
+        ],
+    };
+    let (_gen, mut state) = genesis.build_genesis()?;
+
+    // ------------------------------------------------------------------------
+    // [1/4] Watch-Only Account Export (zero secret leakage)
+    // ------------------------------------------------------------------------
+    println!("[1/4] Watch-Only Account Export (Cold Machine -> Online Hot Coordinator)");
+    let watch = WatchOnlyAccount::from_public_key(
+        alice_cold_kp.public_key(),
+        net,
+        "Alice Cold Signer",
+    )?;
+    let watch_json = watch.to_json_pretty()?;
+    let watch_imported: WatchOnlyAccount = serde_json::from_str(&watch_json)?;
+    let (verified_addr, verified_pk) = watch_imported.verify()?;
+    assert_eq!(verified_addr, alice_addr);
+    println!("  Exported format : {}", watch.format);
+    println!("  Watch address   : {}", watch.address_bech32m);
+    println!("  Public key size : {} bytes (0 secret bytes exported)", verified_pk.as_bytes().len());
+    println!("  SHA-384 check   : {}... OK\n", &watch.checksum_sha384[..24]);
+
+    // ------------------------------------------------------------------------
+    // [2/4] Standard Air-Gapped Transfer (Prepare -> Cold Sign -> Verify -> Apply)
+    // ------------------------------------------------------------------------
+    println!("[2/4] Air-Gapped Cold-Signing Flow (ML-DSA-87, NIST FIPS 204)");
+    let send_amount = parse_elv("750.25")?;
+    let send_fee = DEFAULT_MIN_TX_FEE;
+    let unsigned_tx = UnsignedTransaction::new_transfer(
+        chain_id,
+        verified_addr,
+        bob_addr,
+        send_amount,
+        send_fee,
+        state.nonce(&verified_addr),
+        b"Air-gap treasury payout".to_vec(),
+        verified_pk.algorithm(),
+    )?;
+    let unsigned_pkg = UnsignedSigningPackage::from_unsigned_tx(&unsigned_tx, net)?;
+    println!("  [HOT]  Prepared unsigned package  | SAS Fingerprint: {}", unsigned_pkg.sas_fingerprint);
+
+    let t_sign = Instant::now();
+    let signed_pkg = SignedBroadcastPackage::sign_offline(&unsigned_pkg, &alice_cold_kp)?;
+    let sign_ms = t_sign.elapsed().as_secs_f64() * 1000.0;
+    println!("  [COLD] Verified SAS & signed      | ML-DSA-87 latency: {:.2} ms", sign_ms);
+
+    let t_ver = Instant::now();
+    let verified_tx = signed_pkg.verify_and_extract(Some(&unsigned_pkg))?;
+    let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+    let paid_fee = state.apply_transaction(&verified_tx, chain_id, DEFAULT_MIN_TX_FEE)?;
+    state.credit_proposer_fees(proposer_addr, paid_fee)?;
+    state.verify_supply_invariant()?;
+    println!(
+        "  [HOT]  Verified & executed on WorldState ({:.2} ms) | tx_id: {}...",
+        ver_ms,
+        &signed_pkg.tx_id[..24]
+    );
+    println!(
+        "  Balances -> Alice: {} | Bob: {}\n",
+        format_elv(state.balance(&alice_addr)),
+        format_elv(state.balance(&bob_addr))
+    );
+
+    // ------------------------------------------------------------------------
+    // [3/4] Compromised Hot-Host Deception & Package-Swap Rejection
+    // ------------------------------------------------------------------------
+    println!("[3/4] Defending Against Compromised Hot-Host Attacks");
+    let honest_tx = UnsignedTransaction::new_transfer(
+        chain_id,
+        alice_addr,
+        bob_addr,
+        parse_elv("1")?,
+        DEFAULT_MIN_TX_FEE,
+        state.nonce(&alice_addr),
+        b"1 ELV to Bob".to_vec(),
+        SignatureAlgorithm::MlDsa87,
+    )?;
+    let honest_pkg = UnsignedSigningPackage::from_unsigned_tx(&honest_tx, net)?;
+
+    let evil_tx = UnsignedTransaction::new_transfer(
+        chain_id,
+        alice_addr,
+        attacker_addr,
+        parse_elv("50000")?,
+        DEFAULT_MIN_TX_FEE,
+        state.nonce(&alice_addr),
+        b"50,000 ELV to Attacker".to_vec(),
+        SignatureAlgorithm::MlDsa87,
+    )?;
+    let evil_pkg = UnsignedSigningPackage::from_unsigned_tx(&evil_tx, net)?;
+
+    // Build deceptive package with honest display fields + evil ECBE bytes + forged checksum.
+    let mut deceptive_pkg = honest_pkg.clone();
+    deceptive_pkg.unsigned_ecbe_hex = evil_pkg.unsigned_ecbe_hex.clone();
+    deceptive_pkg.signing_digest_sha384 = evil_pkg.signing_digest_sha384.clone();
+    deceptive_pkg.sas_fingerprint = evil_pkg.sas_fingerprint.clone();
+    let mut enc = Encoder::with_capacity(512);
+    for field in [
+        deceptive_pkg.format.as_bytes(),
+        b"Devnet",
+        &deceptive_pkg.chain_id.to_le_bytes(),
+        deceptive_pkg.sender_bech32m.as_bytes(),
+        deceptive_pkg.recipient_bech32m.as_bytes(),
+        &deceptive_pkg.amount_atomic.to_le_bytes(),
+        deceptive_pkg.amount_elv.as_bytes(),
+        &deceptive_pkg.fee_atomic.to_le_bytes(),
+        deceptive_pkg.fee_elv.as_bytes(),
+        &deceptive_pkg.nonce.to_le_bytes(),
+        deceptive_pkg.memo_utf8_lossy.as_bytes(),
+        &[deceptive_pkg.algorithm.to_u8()],
+        deceptive_pkg.unsigned_ecbe_hex.as_bytes(),
+        deceptive_pkg.signing_digest_sha384.as_bytes(),
+        deceptive_pkg.sas_fingerprint.as_bytes(),
+    ] {
+        enc.write_bytes(field)?;
+    }
+    deceptive_pkg.envelope_checksum_sha384 =
+        tagged_hash("OFFLINE_TX_ENVELOPE", enc.as_bytes()).to_hex();
+
+    let deception_err = SignedBroadcastPackage::sign_offline(&deceptive_pkg, &alice_cold_kp)
+        .expect_err("compromised hot-host display deception MUST be rejected");
+    println!("  [BLOCKED] Display deception (forged checksum) -> {deception_err}");
+
+    let signed_evil = SignedBroadcastPackage::sign_offline(&evil_pkg, &alice_cold_kp)?;
+    let swap_err = signed_evil
+        .verify_and_extract(Some(&honest_pkg))
+        .expect_err("signed package swap MUST be rejected");
+    println!("  [BLOCKED] Signed package swap attack          -> {swap_err}\n");
+
+    // ------------------------------------------------------------------------
+    // [4/4] Dual-Device Hybrid Quantum Vault Offline Co-Signing (ML-DSA-87 + SLH-DSA)
+    // ------------------------------------------------------------------------
+    println!("[4/4] Dual-Device Hybrid Quantum Vault Offline Co-Signing");
+    let vault_deposit = 1_000_000 * BASE_UNITS_PER_ELV;
+    let vault_id = state.create_hybrid_vault(
+        alice_addr,
+        alice_addr,
+        slh_addr,
+        vault_deposit,
+        0,
+        1,
+    )?;
+    let vault = state.hybrid_vaults[&vault_id].clone();
+
+    let vault_withdraw_amt = 200_000 * BASE_UNITS_PER_ELV;
+    let unsigned_w = UnsignedVaultWithdrawal::new(
+        chain_id,
+        vault_id,
+        bob_addr,
+        vault_withdraw_amt,
+        DEFAULT_MIN_TX_FEE,
+        0,
+        b"2-device PQ vault release".to_vec(),
+    )?;
+    let vault_pkg = UnsignedVaultAirGapPackage::from_unsigned_withdrawal(&unsigned_w, &vault, net)?;
+    println!("  [HOT]    Prepared vault package   | SAS Fingerprint: {}", vault_pkg.sas_fingerprint);
+
+    let t_d1 = Instant::now();
+    let partial_mldsa =
+        VaultPartialSignature::sign_primary_offline(&vault_pkg, &alice_cold_kp)?;
+    let d1_ms = t_d1.elapsed().as_secs_f64() * 1000.0;
+    println!("  [COLD 1] ML-DSA-87 partial sig    | {:.2} ms (4,627 B sig)", d1_ms);
+
+    let t_d2 = Instant::now();
+    let partial_slh =
+        VaultPartialSignature::sign_secondary_offline(&vault_pkg, &vault_slh_cold_kp)?;
+    let d2_ms = t_d2.elapsed().as_secs_f64() * 1000.0;
+    println!("  [COLD 2] SLH-DSA-256s partial sig | {:.2} ms (29,792 B sig)", d2_ms);
+
+    let combined = combine_vault_offline_signatures(&vault_pkg, &partial_mldsa, &partial_slh)?;
+    let wire_len = combined.encode_canonical()?.len();
+    state.execute_hybrid_vault_withdrawal(
+        &combined,
+        1,
+        chain_id,
+        DEFAULT_MIN_TX_FEE,
+        proposer_addr,
+    )?;
+    state.verify_supply_invariant()?;
+
+    println!("  [HOT]    Combined & executed dual-signed withdrawal ({wire_len} bytes ECBE)");
+    println!("  Vault remaining : {}", format_elv(state.hybrid_vaults[&vault_id].balance));
+    println!("  Bob balance     : {}", format_elv(state.balance(&bob_addr)));
+    println!(
+        "  Supply invariant: {} == {} (EXACT)",
+        format_elv(state.total_circulating_supply()?),
+        format_elv(MAX_SUPPLY_ATOMIC)
+    );
+    println!("\n========================================================================");
+    println!("  AIR-GAP COLD-SIGNING & DUAL-DEVICE QUANTUM VAULT DEMO PASSED");
+    println!("========================================================================");
+    Ok(())
 }
 
 fn run_demo_vault() -> Result<(), Box<dyn std::error::Error>> {

@@ -8,6 +8,7 @@
 [![Release](https://github.com/elias-b33/Project-Eleva/actions/workflows/release.yml/badge.svg)](https://github.com/elias-b33/Project-Eleva/actions/workflows/release.yml)
 [![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1-orange.svg)](rust-toolchain.toml)
 [![NIST FIPS 204](https://img.shields.io/badge/Signatures-ML--DSA--87%20(FIPS%20204)-00d4ff.svg)](PROTOCOL.md)
+[![NIST FIPS 203](https://img.shields.io/badge/P2P%20KEM-ML--KEM--1024%20(FIPS%20203)-8b5cf6.svg)](docs/AUDIT_PACKAGE.md)
 [![NIST FIPS 205](https://img.shields.io/badge/Agility-SLH--DSA%20(FIPS%20205)-10b981.svg)](PROTOCOL.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
@@ -31,17 +32,20 @@ Legacy Layer 1 blockchains (Bitcoin, Ethereum, Solana) depend on elliptic-curve 
 
 **Project Eleva** starts clean at Genesis with finalized NIST post-quantum standards:
 
-- **Primary Signatures**: **ML-DSA-87 (NIST FIPS 204, Security Category 5)** via pure-Rust `fips204 0.5.0`, cross-verified byte-for-byte against RustCrypto `ml-dsa 0.1.2` with FIPS 204 domain-separated contexts (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`, `ELEVA-VOTE-v1:`).
-- **Hybrid Quantum Vaults (`ML-DSA-87 + SLH-DSA`) — library code and CLI demo, not live on chain**: `eleva-core` implements dual-assumption vaults that need **both** a lattice signature (`ML-DSA-87`) and a hash-based signature (`SLH-DSA-SHA2-256s`), plus optional block-height timelocks (measured `0.90 ms` dual verify, `37,240 B` dual-signed payload), shown by `eleva-cli demo-vault`. There is no vault transaction type yet, so nodes neither accept nor execute vault operations.
-- **Vesting Schedules — library code and CLI demo, not live on chain**: cliff + pure-integer linear `VestingSchedule` logic in `eleva-core`, shown by `eleva-cli demo-vault`. Block execution does not create or enforce vesting locks today.
-- **Staking & Slashing — library code and tests, not live on chain**: validator staking, delegation, unbonding and 20% equivocation slashing with jailing exist in `eleva-core` / `eleva-consensus` with tests, but no transaction type or node code path drives them; the BFT testnet runs a fixed genesis validator set.
-- **Crash-Safe BFT WAL (live)**: `elevad testnet` writes an fsynced `bft.wal` so a restarted validator does not double-sign. Each record carries an unkeyed SHA-384 checksum: it detects torn or corrupted writes, but it is not authentication against someone who can write the file.
+- **Primary Signatures**: **ML-DSA-87 (NIST FIPS 204, Security Category 5)** via pure-Rust `fips204 0.5.0`, cross-verified byte-for-byte in tests against RustCrypto `ml-dsa 0.1.2` and Cryspen's Hax/F*-extracted `libcrux-ml-dsa 0.0.12`, with FIPS 204 domain-separated contexts (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`, `ELEVA-VOTE-v1:`, `ELEVA-PQ-NET-v1:`). Proposals and votes are signed over an explicit message-type tag.
+- **Hybrid Quantum Vaults (`ML-DSA-87 + SLH-DSA`) — library code, persisted state and CLI demo, not live on chain**: `eleva-core` implements dual-assumption vaults that need **both** a lattice signature (`ML-DSA-87`) and a hash-based signature (`SLH-DSA-SHA2-256s`), plus optional block-height timelocks (measured `0.90 ms` dual verify, `37,240 B` dual-signed payload), shown by `eleva-cli demo-vault`. The node's storage persists vault state and the RPC can read it, but the only transaction type is `Transfer`, so no vault can be created or spent on a running chain.
+- **Vesting Schedules — library code and persisted state, not live on chain**: cliff + pure-integer linear `VestingSchedule` logic in `eleva-core`, committed into `state_root` and persisted by `eleva-storage`. No transaction type or genesis path creates a vesting lock, so on a live chain the vesting state is always empty.
+- **Staking, Slashing & Epoch Rotation — library code and tests, not live on chain**: validator staking, delegation, unbonding and 20% equivocation slashing with jailing exist in `eleva-core` / `eleva-consensus` with tests, and the staking state is persisted and readable over RPC. No transaction type populates it, and equivocation evidence is detected but **not slashed on chain**. `elevad testnet --epoch-length` rotates the validator set from that staking state, which no transaction can populate, so in practice the testnet keeps its fixed genesis validator set.
+- **Hybrid Post-Quantum P2P Tunnel (`ML-KEM-1024 + X25519 + ML-DSA-87`) — sessions only**: peers negotiate mutually authenticated **NIST FIPS 203 `ML-KEM-1024`** (cross-checked against RustCrypto `ml-kem 0.3.4`) + ephemeral `X25519` + `ML-DSA-87` + `HKDF-SHA384` + `AES-256-GCM` sessions over `/eleva/v1/pq/1.0.0` with monotonic anti-replay sequencing. `elevad testnet` establishes these sessions, but gossip, consensus and block sync still travel over the ordinary `libp2p` Noise/QUIC channels, whose key exchange is classical.
+- **Air-Gapped Cold-Signing & Watch-Only Custody**: `ExternalSigner` trait, watch-only account export, offline JSON/ECBE signing packages with visual **`XXXX-XXXX` SAS fingerprints** and hot-host verification in both `eleva-cli airgap-*` and the Tauri v2 Desktop Wallet **Air-Gap Signer** tab. The wallet signs an air-gap package only through a single-use backend preview; the CLI shows the verified review before asking for the keystore password.
+- **Side-Channel Hardening & External Audit Readiness**: `subtle 2.6.1` constant-time helpers, a Dudect-style Welch's t-test timing harness (`eleva-bench --timing-audit`), and an auditor dossier in [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md).
+- **Crash-Safe BFT WAL (live)**: `elevad testnet` writes an fsynced `bft.wal` (format v2) so a restarted validator does not double-sign: it holds an exclusive lock, is bound to the chain ID and validator address, truncates a torn trailing record, and persists the lock state. Each record carries an unkeyed SHA-384 checksum: it detects torn or corrupted writes, but it is not authentication against someone who can write the file.
 - **1-Click Public Testnet Deployment Pack**: Ready-to-deploy [deploy/](deploy/PUBLIC_TESTNET_GUIDE.md) stack with Caddy automatic HTTPS/WSS edge proxy, hardened 4-node Docker Compose testnet, and free Vercel deployment config (`apps/explorer/vercel.json`).
 - **Hashing & State Commitments**: **SHA-384 (NIST FIPS 180-4)** domain-separated tagged hashing & binary Merkle trees. Block, transaction and state hashes keep the full 384-bit digest (about 192-bit preimage resistance against Grover); addresses use SHA-384 truncated to 256 bits (about 128-bit preimage resistance against Grover and 128-bit classical collision resistance).
 - **Monetary Integrity**: Hard cap of **`100,000,000.00000000 ELV`** (`10^16` atomic units, 8 decimals), strict checked `u64`/`u128` arithmetic with `overflow-checks = true` in release builds, zero floating-point math, zero mint opcodes, and global supply conservation asserted on every block & cold boot.
-- **Consensus & Networking**: **Tendermint BFT** (arXiv:1807.04938) with >2/3 **ML-DSA-87 Quorum Certificates**, verifiable `EquivocationEvidence`, and `libp2p 0.57.1` dual TCP+Noise & QUIC (`0.14.0`) Gossipsub + block sync (with honest disclosure of upstream non-PQ transport dependencies).
-- **Crash-Safe Storage**: Pure-Rust ACID MVCC **`redb 5.0.1`** behind an abstract `LedgerStore` trait with cold-restart genesis, signature, state-root, and supply audits.
-- **Desktop Wallet & Explorer**: **Tauri v2** desktop wallet (private keys isolated strictly inside Rust `Zeroizing` memory + Argon2id 64 MiB + AES-256-GCM vault) and **Next.js 16** dark block explorer backed 100% by live REST & WebSocket node telemetry.
+- **Consensus & Networking**: **Tendermint BFT** (arXiv:1807.04938) with >2/3 **ML-DSA-87 Quorum Certificates**, per-step round timeouts that grow each round, a 15 s future-timestamp bound on proposals, verifiable `EquivocationEvidence` (detected, not slashed on chain), and `libp2p 0.57.1` dual TCP+Noise & QUIC (`0.14.0`) Gossipsub + byte-budgeted block sync + **Kademlia DHT** discovery. Gossip is validated before it is forwarded (separate consensus and transaction queues), gossipsub peer scoring is on, and peers that send provably invalid messages collect strikes and are banned. The `libp2p` transports use classical key exchange.
+- **Crash-Safe Storage & Verifiable Fast-Sync Snapshots**: Pure-Rust ACID MVCC **`redb 5.0.1`** behind an abstract `LedgerStore` trait persisting accounts, blocks, the quorum certificate of every finalized block (written atomically with the block), vesting schedules, hybrid vaults and PoS staking state, plus `StateSnapshot` export/restore (`elevad snapshot-export` / `snapshot-restore`) that checks the snapshot digest, tip-block signature, state root and supply on restore, and cold-restart state-root/supply audits. A restored testnet node verifies the tip's stored QC against the validator set at boot.
+- **Desktop Wallet & Explorer**: **Tauri v2** desktop wallet (private keys isolated strictly inside Rust `Zeroizing` memory + Argon2id 64 MiB + AES-256-GCM vault + Rust-enforced idle auto-lock timer) and **Next.js 16** dark block explorer backed 100% by live REST & WebSocket node telemetry.
 
 ---
 
@@ -49,16 +53,19 @@ Legacy Layer 1 blockchains (Bitcoin, Ethereum, Solana) depend on elliptic-curve 
 
 Project Eleva has **not** had an external audit. An internal security review in December 2026 led to the fixes summarised below. The full list of controls and open items is in [SECURITY.md](SECURITY.md).
 
-**Live on chain today**: ML-DSA-87 transfers (the only transaction type), the single-node devnet and the 4-validator Tendermint BFT testnet with a fixed genesis validator set, `redb` persistence, the mempool, the REST/JSON-RPC/WebSocket API with the devnet/testnet faucet, and the fsynced `bft.wal`.
+**Live on chain today**: ML-DSA-87 and SLH-DSA transfers (`Transfer` is the only transaction type), the single-node devnet and the 4-validator Tendermint BFT testnet with a fixed genesis validator set, `redb` persistence with stored quorum certificates, the mempool, the REST/JSON-RPC/WebSocket API with the devnet/testnet faucet, the fsynced `bft.wal`, Kademlia discovery with peer banning, snapshot export/restore, and air-gapped signing of transfers.
 
-**Library code and CLI demos only**: hybrid ML-DSA-87 + SLH-DSA vaults, vesting schedules, staking/delegation/unbonding, and equivocation slashing/jailing. They are implemented and tested in `eleva-core` / `eleva-consensus` and shown by `eleva-cli demo-vault`, but no transaction type or block-execution path uses them.
+**Library code, persisted state and RPC reads only**: hybrid ML-DSA-87 + SLH-DSA vaults, vesting schedules, staking/delegation/unbonding, and equivocation slashing/jailing. They are implemented and tested in `eleva-core` / `eleva-consensus` and shown by `eleva-cli demo-vault`; the node persists vesting, vault and staking state and serves it over RPC. Because `Transfer` is the only transaction type, none of this state can be created or changed on a running chain, equivocation is not slashed on chain, and `--epoch-length` rotation reads staking state that no transaction can populate.
 
-**SLH-DSA**: addresses and signatures are implemented (`slh-dsa` feature, on by default). SLH-DSA-signed transactions are not accepted yet, because a 29,792 B signature exceeds the 16 KiB `MAX_TX_BYTES` limit; a per-algorithm size limit is being added.
+**Hybrid PQ tunnel**: `elevad testnet` establishes ML-KEM-1024 + X25519 + ML-DSA-87 tunnel sessions with its peers, but gossip, consensus and block sync are not sent through them; they use the ordinary `libp2p` channels.
+
+**SLH-DSA**: addresses and signatures are implemented (`slh-dsa` feature, on by default). Transaction size limits are per algorithm: 16 KiB for ML-DSA-87 and 32 KiB for SLH-DSA (a 29,792 B signature), so SLH-DSA accounts can spend.
 
 **Hardening from the review**
+- **Consensus & P2P**: WAL v2 (exclusive lock, chain/validator binding, torn-tail truncation, persisted lock state); quorum certificates stored atomically with blocks, verified at boot and served to sync from storage; per-step round timeouts; a 15 s future-timestamp bound at proposal validation; proposals and votes signed over an explicit message-type tag; gossip validated before forwarding, with peer scoring and strike-based bans; a block-sync loop with a byte budget; per-algorithm transaction size limits; cheap mempool checks before signature verification.
 - **RPC**: per-client budgets (per IP, IPv6 per /64) for requests, transaction submission and the faucet, charged after cheap validation; faucet cooldown per address and per client plus a global daily cap; capped and paginated heavy reads, cached status, request timeouts, worker and WebSocket connection caps; browser writes only from configured CORS origins; dev block-sealing endpoints off except on a single-node devnet.
 - **Keystores & CLI**: keystores are written atomically with mode `0600`; Argon2id parameters read from files are capped; recipients are checked against the node's network; `eleva-cli` reads passwords from `--password-file`, `--password-env` or a hidden prompt (literal `--password` still works but warns); `wallet-new` prints the recovery phrase only with `--show-mnemonic` and refuses to overwrite without `--force`.
-- **Desktop wallet**: vault format v2 authenticates the network, RPC URL and account list; remote RPC must be `https://`; signing is bound to a single-use backend preview with a fee ceiling; key export needs the vault password; 10-minute idle auto-lock; no clipboard copy of the recovery phrase.
+- **Desktop wallet**: vault format v2 authenticates the network, RPC URL, account list and idle auto-lock timeout; remote RPC must be `https://`; transfer and air-gap signing are bound to a single-use backend preview with a fee ceiling; key and backup export need the vault password; idle auto-lock enforced in Rust (default 5 minutes, configurable 30 s to 60 min); no clipboard copy of the recovery phrase.
 - **CI & explorer**: read-only default workflow token, actions pinned to commit SHAs, a bounded `cargo-fuzz` smoke job, and a Content-Security-Policy for the hosted explorer.
 
 **RPC settings for node operators** (read from the environment when `elevad` starts its RPC server):
@@ -135,6 +142,7 @@ Generates 2 independent ML-DSA-87 wallets, transfers `ELV`, verifies signatures,
 ```bash
 cargo run --release --bin eleva-cli -- demo-m2
 cargo run --release --bin eleva-cli -- demo-vault
+cargo run --release --bin eleva-cli -- airgap-demo
 ```
 
 ### 2. Run the Live Devnet Node + Dark Block Explorer
@@ -160,9 +168,10 @@ cd apps/wallet && npm ci && npm run tauri dev
 ### 5. Run the Full Verification & Benchmark Suites
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                                      # 126 tests at the time of writing (incl. SLH-DSA, vault/vesting/staking library code, BFT WAL, RPC hardening, proptest & 6,400+ fuzz mutations)
-cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 17 Tauri wallet vault/signing tests
+cargo test --workspace                                      # 214 tests at the time of writing (incl. SLH-DSA, ML-KEM, vault/vesting/staking library code and persistence, BFT WAL, QCs, snapshots, gossip validation, RPC hardening, air-gap, proptest & 6,400+ fuzz mutations)
+cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 23 Tauri wallet vault, signing, auto-lock & air-gap tests
 cargo run --release --bin eleva-bench                       # Live 8-metric hardware benchmark suite
+cargo run --release --bin eleva-bench -- --timing-audit     # Release-mode Dudect Welch's t-test timing side-channel suite
 ```
 
 ### 6. Deploy a Public Experimental Testnet + Live Explorer URL
@@ -176,5 +185,6 @@ See [deploy/PUBLIC_TESTNET_GUIDE.md](deploy/PUBLIC_TESTNET_GUIDE.md) for the 5-m
 - [PROTOCOL.md](PROTOCOL.md) — Formal ECBE binary encoding, SHA-384 tagged hashing, FIPS 204/205 contexts, STF & Tendermint BFT spec
 - [THREAT_MODEL.md](THREAT_MODEL.md) — 13-category formal threat model separating Implemented vs. Proposed security controls
 - [SECURITY.md](SECURITY.md) — Honest security posture, cryptographic audit inventory & key-hygiene invariants
+- [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md) — External auditor dossier: 3-way/2-way differential verification, TB-1..TB-4 trust boundaries, `T1`–`T13` threat-to-test matrix & pre-mainnet audit checklist
 - [PROGRESS.md](PROGRESS.md) — Living milestone tracker, test verification matrix & complete measured benchmark tables
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution standards & pre-PR verification checklist
