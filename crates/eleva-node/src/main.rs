@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use eleva_consensus::{
-    BftStep, TendermintEngine, ValidatorInfo, ValidatorSet, load_finalized_block,
+    BftStep, ConsensusMessage, TendermintEngine, ValidatorInfo, ValidatorSet,
+    load_finalized_block,
 };
 use eleva_core::{
     DEFAULT_MIN_TX_FEE, GenesisAllocation, GenesisConfig, MAX_BLOCK_BYTES, MAX_BLOCK_TXS,
@@ -9,19 +10,21 @@ use eleva_core::{
 use eleva_crypto::{Address, EncryptedKeystore, KeyPair, Network, SignatureAlgorithm, raw_sha384};
 use eleva_mempool::{Mempool, MempoolConfig};
 use eleva_network::{
-    MAX_SYNC_BLOCKS_PER_REQUEST, Multiaddr, P2pConfig, P2pEvent, SyncRequest, SyncResponse,
+    Multiaddr, P2pConfig, P2pEvent, PeerId, SyncRequest, SyncResponse, build_blocks_response,
     spawn_p2p_with_peers_counter,
 };
+use eleva_node::sync::{BlockSync, SYNC_STATUS_POLL_INTERVAL};
 use eleva_node::{
     ElevaNode, GENESIS_FILENAME, LEDGER_DB_FILENAME, NodeConfig, current_unix_ms,
 };
 use eleva_rpc::{FaucetConfig, RpcConfig, RpcService, serve_with_shutdown};
 use eleva_storage::{LedgerStore, RedbLedgerStore};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
@@ -544,10 +547,16 @@ async fn run_testnet_validator(
     let bft_rpc = service.clone();
     let bft_p2p = p2p.clone();
     let cadence = Duration::from_millis(block_time_ms.max(500));
+    let mut block_sync = BlockSync::new(Network::Testnet.chain_id(), store.chain_meta()?.genesis_hash);
 
     let bft_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(cadence);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut sync_ticker = tokio::time::interval(Duration::from_secs(1));
+        sync_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut status_ticker = tokio::time::interval(SYNC_STATUS_POLL_INTERVAL);
+        status_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut connected: HashSet<PeerId> = HashSet::new();
         // After a restart, re-broadcast the proposal/votes recorded in the WAL verbatim (never
         // re-signed) once enough peers are connected to hear them.
         let mut rebroadcast_pending = true;
@@ -566,10 +575,16 @@ async fn run_testnet_validator(
                         }
                         P2pEvent::PeerConnected(peer) => {
                             info!(%peer, active_peers = bft_p2p.connected_peers_count(), "peer connected");
+                            connected.insert(peer);
                             let _ = bft_p2p.request_sync(peer, SyncRequest::GetStatus).await;
                         }
                         P2pEvent::PeerDisconnected(peer) => {
                             info!(%peer, active_peers = bft_p2p.connected_peers_count(), "peer disconnected");
+                            connected.remove(&peer);
+                            let local_tip = engine.height().saturating_sub(1);
+                            if let Some((p, req)) = block_sync.on_peer_disconnected(&peer, local_tip, Instant::now()) {
+                                let _ = bft_p2p.request_sync(p, req).await;
+                            }
                         }
                         P2pEvent::GossipTransaction { tx, .. } => {
                             if let Ok(sender_acct) = bft_store.get_account(&tx.unsigned.sender)
@@ -578,7 +593,18 @@ async fn run_testnet_validator(
                                 let _ = mp.submit(tx, sender_acct);
                             }
                         }
-                        P2pEvent::GossipConsensus { message, .. } => {
+                        P2pEvent::GossipConsensus { from, message } => {
+                            // Consensus traffic from a height above ours proves we fell behind:
+                            // probe the sender's status (rate-limited) to start catch-up sync.
+                            let msg_height = match &message {
+                                ConsensusMessage::Proposal(p) => p.height,
+                                ConsensusMessage::Vote(v) => v.height,
+                                ConsensusMessage::FinalizedBlock(fb) => fb.block.header.height,
+                            };
+                            let local_tip = engine.height().saturating_sub(1);
+                            if block_sync.should_probe_status(from, msg_height, local_tip, Instant::now()) {
+                                let _ = bft_p2p.request_sync(from, SyncRequest::GetStatus).await;
+                            }
                             match engine.on_message(message) {
                                 Ok(step_res) => {
                                     if let Some(ev) = step_res.equivocation {
@@ -623,44 +649,37 @@ async fn run_testnet_validator(
                                     Err(e) => SyncResponse::Error(e.to_string()),
                                 },
                                 SyncRequest::GetBlocks { from_height, max_blocks } => {
-                                    let count = (max_blocks as usize).min(MAX_SYNC_BLOCKS_PER_REQUEST);
-                                    let mut blocks = Vec::new();
-                                    for offset in 0..count {
-                                        let h = from_height.saturating_add(offset as u64);
-                                        // Served from storage: each QC is persisted atomically
-                                        // with its block, so sync survives restarts.
-                                        if let Ok(Some(fb)) = load_finalized_block(&bft_store, h) {
-                                            blocks.push(fb);
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                    SyncResponse::Blocks(blocks)
+                                    // Served from storage (each QC is persisted atomically with
+                                    // its block) and bounded by the response byte budget.
+                                    build_blocks_response(from_height, max_blocks, |h| {
+                                        load_finalized_block(&bft_store, h).ok().flatten()
+                                    })
                                 }
                             };
                             let _ = bft_p2p.respond_sync(channel, response).await;
                         }
                         P2pEvent::SyncResponseReceived { peer, response } => {
                             match response {
-                                SyncResponse::Status { tip_height, .. } => {
-                                    if let Ok(meta) = bft_store.chain_meta()
-                                        && tip_height > meta.tip_height
-                                    {
-                                        let _ = bft_p2p
-                                            .request_sync(
-                                                peer,
-                                                SyncRequest::GetBlocks {
-                                                    from_height: meta.tip_height + 1,
-                                                    max_blocks: MAX_SYNC_BLOCKS_PER_REQUEST as u32,
-                                                },
-                                            )
-                                            .await;
+                                SyncResponse::Status { chain_id, genesis_hash, tip_height, .. } => {
+                                    let local_tip = engine.height().saturating_sub(1);
+                                    match block_sync.on_status(peer, chain_id, genesis_hash, tip_height, local_tip, Instant::now()) {
+                                        Ok(Some((p, req))) => {
+                                            let _ = bft_p2p.request_sync(p, req).await;
+                                        }
+                                        Ok(None) => {}
+                                        Err(rejection) => {
+                                            warn!(%peer, ?rejection, "peer serves a different chain; disconnecting");
+                                            let _ = bft_p2p.disconnect(peer).await;
+                                        }
                                     }
                                 }
                                 SyncResponse::Blocks(finalized_blocks) => {
+                                    let mut applied = 0usize;
+                                    let mut rejected = false;
                                     for fb in finalized_blocks {
                                         match engine.apply_finalized_block(fb) {
                                             Ok(sealed) => {
+                                                applied += 1;
                                                 if let Ok(ws) = bft_store.load_world_state()
                                                     && let Ok(mut mp) = bft_mempool.write()
                                                 {
@@ -674,16 +693,43 @@ async fn run_testnet_validator(
                                             }
                                             Err(err) => {
                                                 warn!("rejected synced block: {err}");
+                                                rejected = true;
                                                 break;
                                             }
                                         }
                                     }
+                                    let local_tip = engine.height().saturating_sub(1);
+                                    if let Some((p, req)) = block_sync.on_blocks(peer, applied, rejected, local_tip, Instant::now()) {
+                                        let _ = bft_p2p.request_sync(p, req).await;
+                                    }
                                 }
                                 SyncResponse::Error(msg) => {
                                     warn!(%peer, "sync peer returned error: {msg}");
+                                    let local_tip = engine.height().saturating_sub(1);
+                                    if let Some((p, req)) = block_sync.on_blocks(peer, 0, true, local_tip, Instant::now()) {
+                                        let _ = bft_p2p.request_sync(p, req).await;
+                                    }
                                 }
                             }
                         }
+                        P2pEvent::SyncRequestFailed { peer, request, error } => {
+                            warn!(%peer, ?request, "sync request failed: {error}");
+                            let local_tip = engine.height().saturating_sub(1);
+                            if let Some((p, req)) = block_sync.on_request_failed(peer, &request, local_tip, Instant::now()) {
+                                let _ = bft_p2p.request_sync(p, req).await;
+                            }
+                        }
+                    }
+                }
+                _ = sync_ticker.tick() => {
+                    let local_tip = engine.height().saturating_sub(1);
+                    if let Some((p, req)) = block_sync.poll(local_tip, Instant::now()) {
+                        let _ = bft_p2p.request_sync(p, req).await;
+                    }
+                }
+                _ = status_ticker.tick() => {
+                    for peer in connected.iter().filter(|p| !block_sync.is_incompatible(p)) {
+                        let _ = bft_p2p.request_sync(*peer, SyncRequest::GetStatus).await;
                     }
                 }
                 _ = ticker.tick() => {

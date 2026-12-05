@@ -39,9 +39,11 @@ pub use libp2p::{Multiaddr, PeerId, request_response::ResponseChannel};
 pub use protocol::{
     ElevaSyncCodec, MAX_GOSSIP_MESSAGE_BYTES, MAX_SYNC_BLOCKS_PER_REQUEST, MAX_SYNC_ERROR_BYTES,
     MAX_SYNC_QC_BYTES, MAX_SYNC_REQUEST_BYTES, MAX_SYNC_RESPONSE_BYTES, SYNC_PROTOCOL,
-    SyncRequest, SyncResponse, TOPIC_CONSENSUS, TOPIC_TXS,
+    SYNC_RESPONSE_BYTE_BUDGET, SyncRequest, SyncResponse, TOPIC_CONSENSUS, TOPIC_TXS,
+    build_blocks_response,
 };
 pub use service::{
-    DEFAULT_MAX_PEERS, P2pCommand, P2pConfig, P2pEvent, P2pHandle, spawn_p2p,
+    BOOTNODE_REDIAL_INTERVAL, DEFAULT_MAX_PEERS, P2pCommand, P2pConfig, P2pEvent, P2pHandle,
+    spawn_p2p,
     spawn_p2p_with_peers_counter,
 };

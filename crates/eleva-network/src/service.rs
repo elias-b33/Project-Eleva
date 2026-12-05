@@ -11,7 +11,8 @@ use futures_util::StreamExt;
 use libp2p::gossipsub::{self, IdentTopic, TopicHash};
 use libp2p::identify;
 use libp2p::multiaddr::Protocol;
-use libp2p::request_response::{self, ResponseChannel};
+use libp2p::core::ConnectedPoint;
+use libp2p::request_response::{self, OutboundRequestId, ResponseChannel};
 use libp2p::swarm::SwarmEvent;
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder};
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,14 @@ const MAX_IDENTIFY_ADDRS_PER_PEER: usize = 8;
 
 /// Bootnode reconnect cadence when a node has configured bootnodes and zero peers.
 const BOOTNODE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Cadence at which bootnodes that are not currently connected are redialed even while other
+/// peers are connected (a node must not stay partitioned from its bootnodes forever just because
+/// it still has one unrelated peer).
+pub const BOOTNODE_REDIAL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Upper bound on outstanding outbound sync requests tracked for failure attribution.
+const MAX_TRACKED_SYNC_REQUESTS: usize = 1024;
 
 /// Configuration for [`spawn_p2p`].
 #[derive(Debug, Clone)]
@@ -84,6 +93,8 @@ pub enum P2pCommand {
         channel: ResponseChannel<SyncResponse>,
         response: SyncResponse,
     },
+    /// Closes all connections to `peer` (e.g. a peer serving a different chain).
+    DisconnectPeer(PeerId),
     Shutdown,
 }
 
@@ -109,6 +120,13 @@ pub enum P2pEvent {
     SyncResponseReceived {
         peer: PeerId,
         response: SyncResponse,
+    },
+    /// An outbound sync request failed (timeout, I/O error, oversized/undecodable response,
+    /// unsupported protocol); the requester should retry elsewhere or with a smaller batch.
+    SyncRequestFailed {
+        peer: PeerId,
+        request: SyncRequest,
+        error: String,
     },
 }
 
@@ -180,6 +198,11 @@ impl P2pHandle {
     ) -> Result<(), NetworkError> {
         self.send_cmd(P2pCommand::RespondSync { channel, response })
             .await
+    }
+
+    /// Closes all connections to `peer`.
+    pub async fn disconnect(&self, peer: PeerId) -> Result<(), NetworkError> {
+        self.send_cmd(P2pCommand::DisconnectPeer(peer)).await
     }
 
     /// Signals the background P2P Swarm task to shut down cleanly.
@@ -312,16 +335,26 @@ async fn run_swarm_loop(
 
     let mut connected_peers: HashSet<PeerId> = HashSet::new();
     let mut peer_topics: HashMap<PeerId, HashSet<TopicHash>> = HashMap::new();
+    let mut sync_requests: HashMap<OutboundRequestId, SyncRequest> = HashMap::new();
+
+    // Bootnode identities: taken from a `/p2p/<id>` suffix if configured, otherwise learned from
+    // the first outbound connection established to the dialed address.
+    let mut bootnode_peers: Vec<Option<PeerId>> = bootnodes.iter().map(peer_id_of).collect();
+    let mut bootnode_dial_addrs: HashMap<Multiaddr, usize> = HashMap::new();
 
     // Initiate initial dials to any configured bootnodes.
-    for addr in &bootnodes {
-        dial_addr(&mut swarm, addr).await;
+    for (idx, addr) in bootnodes.iter().enumerate() {
+        let resolved = dial_addr(&mut swarm, addr).await;
+        bootnode_dial_addrs.insert(strip_p2p(&resolved), idx);
     }
 
     let mut retry_ticker = tokio::time::interval(BOOTNODE_RETRY_INTERVAL);
     retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the immediate first tick since we already dialed bootnodes above.
     retry_ticker.tick().await;
+    let mut redial_ticker = tokio::time::interval(BOOTNODE_REDIAL_INTERVAL);
+    redial_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    redial_ticker.tick().await;
 
     loop {
         tokio::select! {
@@ -341,8 +374,17 @@ async fn run_swarm_loop(
                         dial_addr(&mut swarm, &addr).await;
                     }
                     P2pCommand::RequestSync { peer, request } => {
-                        let req_id = swarm.behaviour_mut().sync.send_request(&peer, request);
+                        let req_id = swarm
+                            .behaviour_mut()
+                            .sync
+                            .send_request(&peer, request.clone());
+                        if sync_requests.len() < MAX_TRACKED_SYNC_REQUESTS {
+                            sync_requests.insert(req_id, request);
+                        }
                         trace!(%peer, %req_id, "dispatched outbound sync request");
+                    }
+                    P2pCommand::DisconnectPeer(peer) => {
+                        let _ = swarm.disconnect_peer_id(peer);
                     }
                     P2pCommand::RespondSync { channel, response } => {
                         if swarm.behaviour_mut().sync.send_response(channel, response).is_err() {
@@ -357,15 +399,33 @@ async fn run_swarm_loop(
             }
             _ = retry_ticker.tick(), if !bootnodes.is_empty() => {
                 if connected_peers.is_empty() {
-                    for addr in &bootnodes {
-                        dial_addr(&mut swarm, addr).await;
+                    for (idx, addr) in bootnodes.iter().enumerate() {
+                        let resolved = dial_addr(&mut swarm, addr).await;
+                        bootnode_dial_addrs.insert(strip_p2p(&resolved), idx);
                     }
                 }
             }
+            _ = redial_ticker.tick(), if !bootnodes.is_empty() => {
+                for idx in bootnodes_needing_redial(&bootnode_peers, &connected_peers) {
+                    let resolved = dial_addr(&mut swarm, &bootnodes[idx]).await;
+                    bootnode_dial_addrs.insert(strip_p2p(&resolved), idx);
+                }
+            }
             swarm_event = swarm.select_next_some() => {
+                if let SwarmEvent::ConnectionEstablished {
+                    peer_id,
+                    endpoint: ConnectedPoint::Dialer { address, .. },
+                    ..
+                } = &swarm_event
+                    && let Some(&idx) = bootnode_dial_addrs.get(&strip_p2p(address))
+                    && bootnode_peers[idx].is_none()
+                {
+                    bootnode_peers[idx] = Some(*peer_id);
+                }
                 let keep_running = handle_swarm_event(
                     &mut swarm,
                     swarm_event,
+                    &mut sync_requests,
                     &tx_topic_hash,
                     &consensus_topic_hash,
                     max_peers,
@@ -390,6 +450,7 @@ async fn run_swarm_loop(
 fn handle_swarm_event(
     swarm: &mut Swarm<ElevaBehaviour>,
     event: SwarmEvent<ElevaBehaviourEvent>,
+    sync_requests: &mut HashMap<OutboundRequestId, SyncRequest>,
     tx_topic_hash: &TopicHash,
     consensus_topic_hash: &TopicHash,
     max_peers: usize,
@@ -552,10 +613,13 @@ fn handle_swarm_event(
                             channel,
                         },
                     ),
-                    request_response::Message::Response { response, .. } => emit_event(
-                        event_tx,
-                        P2pEvent::SyncResponseReceived { peer, response },
-                    ),
+                    request_response::Message::Response {
+                        request_id,
+                        response,
+                    } => {
+                        sync_requests.remove(&request_id);
+                        emit_event(event_tx, P2pEvent::SyncResponseReceived { peer, response })
+                    }
                 },
                 request_response::Event::OutboundFailure {
                     peer,
@@ -564,7 +628,17 @@ fn handle_swarm_event(
                     ..
                 } => {
                     warn!(%peer, %request_id, %error, "outbound sync request failed");
-                    true
+                    match sync_requests.remove(&request_id) {
+                        Some(request) => emit_event(
+                            event_tx,
+                            P2pEvent::SyncRequestFailed {
+                                peer,
+                                request,
+                                error: error.to_string(),
+                            },
+                        ),
+                        None => true,
+                    }
                 }
                 request_response::Event::InboundFailure {
                     peer,
@@ -678,11 +752,42 @@ fn refresh_gossip_ready_count(
 }
 
 /// Dials `addr`, resolving `/dns`, `/dns4`, or `/dns6` hostnames via Tokio if present.
-async fn dial_addr(swarm: &mut Swarm<ElevaBehaviour>, addr: &Multiaddr) {
+/// Returns the (resolved) address that was dialed.
+async fn dial_addr(swarm: &mut Swarm<ElevaBehaviour>, addr: &Multiaddr) -> Multiaddr {
     let resolved = resolve_multiaddr_dns(addr).await;
     if let Err(err) = swarm.dial(resolved.clone()) {
         debug!(%addr, %resolved, %err, "failed to initiate P2P dial");
     }
+    resolved
+}
+
+/// Returns the `/p2p/<peer id>` component of `addr`, if any.
+fn peer_id_of(addr: &Multiaddr) -> Option<PeerId> {
+    addr.iter().find_map(|p| match p {
+        Protocol::P2p(id) => Some(id),
+        _ => None,
+    })
+}
+
+/// Returns `addr` without any `/p2p/<peer id>` component (for matching dialed addresses).
+fn strip_p2p(addr: &Multiaddr) -> Multiaddr {
+    addr.iter()
+        .filter(|p| !matches!(p, Protocol::P2p(_)))
+        .collect()
+}
+
+/// Indices of bootnodes that should be redialed: never identified, or identified but not
+/// currently connected.
+fn bootnodes_needing_redial(
+    bootnode_peers: &[Option<PeerId>],
+    connected: &HashSet<PeerId>,
+) -> Vec<usize> {
+    bootnode_peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| peer.is_none_or(|p| !connected.contains(&p)))
+        .map(|(idx, _)| idx)
+        .collect()
 }
 
 async fn resolve_multiaddr_dns(addr: &Multiaddr) -> Multiaddr {
@@ -732,4 +837,33 @@ async fn resolve_multiaddr_dns(addr: &Multiaddr) -> Multiaddr {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootnodes_are_redialed_unless_known_and_connected() {
+        let a = PeerId::random();
+        let b = PeerId::random();
+        let connected: HashSet<PeerId> = [a].into_iter().collect();
+        // Before the fix bootnodes were only redialed with ZERO connected peers; a node holding
+        // one unrelated peer stayed partitioned from its bootnodes forever.
+        assert_eq!(
+            bootnodes_needing_redial(&[Some(a), Some(b), None], &connected),
+            vec![1, 2]
+        );
+        assert!(bootnodes_needing_redial(&[Some(a)], &connected).is_empty());
+    }
+
+    #[test]
+    fn p2p_suffix_is_parsed_and_stripped_for_address_matching() {
+        let id = PeerId::random();
+        let with: Multiaddr = format!("/ip4/10.0.0.1/tcp/9000/p2p/{id}").parse().unwrap();
+        let without: Multiaddr = "/ip4/10.0.0.1/tcp/9000".parse().unwrap();
+        assert_eq!(peer_id_of(&with), Some(id));
+        assert_eq!(peer_id_of(&without), None);
+        assert_eq!(strip_p2p(&with), without);
+    }
 }
