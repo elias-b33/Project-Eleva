@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eleva_core::{
     BASE_UNITS_PER_ELV, CanonicalCodec, DEFAULT_MIN_TX_FEE, GenesisAllocation, GenesisConfig,
-    MAX_SUPPLY_ATOMIC, UnsignedTransaction, format_elv, parse_elv,
+    HybridVaultWithdrawal, MAX_SUPPLY_ATOMIC, UnsignedTransaction, UnsignedVaultWithdrawal,
+    VestingSchedule, format_elv, parse_elv,
 };
 use eleva_crypto::{
     Address, EncryptedKeystore, HdWallet, KdfParams, KeyPair, Network, SignatureAlgorithm,
@@ -82,6 +83,9 @@ enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Run a live post-quantum security showcase of Protocol-Enforced Anti-Rugpull Vesting Locks
+    /// and Native Hybrid Quantum Vaults (dual ML-DSA-87 + SLH-DSA-SHA2-256s signatures).
+    DemoVault,
 }
 
 fn main() -> ExitCode {
@@ -188,7 +192,181 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::DemoM2 { data_dir } => run_demo_m2(data_dir),
+        Command::DemoVault => run_demo_vault(),
     }
+}
+
+fn run_demo_vault() -> Result<(), Box<dyn std::error::Error>> {
+    println!("========================================================================");
+    println!("  PROJECT ELEVA (ELV) — ANTI-RUGPULL VESTING & HYBRID QUANTUM VAULT DEMO");
+    println!("  Primary Vault Key   : ML-DSA-87 (NIST FIPS 204, Lattice / 4,627 B sig)");
+    println!("  Secondary Vault Key : SLH-DSA-SHA2-256s (NIST FIPS 205, Hash / 29,792 B sig)");
+    println!("========================================================================\n");
+
+    let net = Network::Devnet;
+    let chain_id = net.chain_id();
+
+    let founder_kp = KeyPair::generate(SignatureAlgorithm::MlDsa87)?;
+    let vault_mldsa = KeyPair::generate(SignatureAlgorithm::MlDsa87)?;
+    let vault_slhdsa = KeyPair::generate(SignatureAlgorithm::SlhDsaSha2_256s)?;
+    let recipient_kp = KeyPair::generate(SignatureAlgorithm::MlDsa87)?;
+    let proposer_kp = KeyPair::generate(SignatureAlgorithm::MlDsa87)?;
+
+    let founder_addr = Address::from_public_key(founder_kp.public_key());
+    let primary_addr = Address::from_public_key(vault_mldsa.public_key());
+    let secondary_addr = Address::from_public_key(vault_slhdsa.public_key());
+    let recipient_addr = Address::from_public_key(recipient_kp.public_key());
+    let proposer_addr = Address::from_public_key(proposer_kp.public_key());
+
+    let founder_alloc = 20_000_000 * BASE_UNITS_PER_ELV;
+    let vault_owner_alloc = 5_000_000 * BASE_UNITS_PER_ELV;
+    let community_alloc = MAX_SUPPLY_ATOMIC - founder_alloc - vault_owner_alloc;
+
+    let genesis = GenesisConfig {
+        chain_id,
+        timestamp_ms: current_unix_ms(),
+        min_tx_fee: DEFAULT_MIN_TX_FEE,
+        allocations: vec![
+            GenesisAllocation {
+                address: founder_addr,
+                amount: founder_alloc,
+                label: "Founder Allocation (100% Protocol-Vested)".into(),
+            },
+            GenesisAllocation {
+                address: primary_addr,
+                amount: vault_owner_alloc,
+                label: "Vault Owner".into(),
+            },
+            GenesisAllocation {
+                address: recipient_addr,
+                amount: community_alloc,
+                label: "Community Treasury".into(),
+            },
+        ],
+    };
+    let (_gen_blk, mut state) = genesis.build_genesis()?;
+
+    // ------------------------------------------------------------------------
+    // PART 1: Protocol-Enforced Anti-Rugpull Vesting Lock (Cliff + Linear Unlock)
+    // ------------------------------------------------------------------------
+    println!("[1/2] Protocol-Enforced Anti-Rugpull Vesting Lock");
+    state.register_vesting_schedule(VestingSchedule {
+        beneficiary: founder_addr,
+        total_locked: founder_alloc,
+        start_height: 0,
+        cliff_height: 100,
+        end_height: 400,
+    })?;
+
+    println!("  Founder balance   : {}", format_elv(state.balance(&founder_addr)));
+    println!("  Vesting schedule  : start=#0, cliff=#100, full_unlock=#400");
+    println!(
+        "  Spendable at #50  : {} (locked: {})",
+        format_elv(state.spendable_balance(&founder_addr, 50)),
+        format_elv(state.locked_balance(&founder_addr, 50))
+    );
+
+    let early_spend = UnsignedTransaction::new_transfer(
+        chain_id,
+        founder_addr,
+        recipient_addr,
+        BASE_UNITS_PER_ELV,
+        DEFAULT_MIN_TX_FEE,
+        0,
+        b"early spend attempt".to_vec(),
+        SignatureAlgorithm::MlDsa87,
+    )?
+    .sign(&founder_kp)?;
+
+    let early_err = state
+        .apply_transaction_at_height(&early_spend, 50, chain_id, DEFAULT_MIN_TX_FEE)
+        .expect_err("spending locked founder tokens before cliff MUST fail");
+    println!("  [BLOCKED @ #50]   : {early_err}");
+    println!(
+        "  Spendable at #100 : {} (25% vested at cliff)",
+        format_elv(state.spendable_balance(&founder_addr, 100))
+    );
+    println!(
+        "  Spendable at #400 : {} (100% unlocked)\n",
+        format_elv(state.spendable_balance(&founder_addr, 400))
+    );
+
+    // ------------------------------------------------------------------------
+    // PART 2: Native Hybrid Quantum Vault (Dual ML-DSA-87 + SLH-DSA-SHA2-256s)
+    // ------------------------------------------------------------------------
+    println!("[2/2] Native Hybrid Quantum Vault (ML-DSA-87 + SLH-DSA-SHA2-256s)");
+    let deposit = 1_000_000 * BASE_UNITS_PER_ELV;
+    let vault_id = state.create_hybrid_vault(
+        primary_addr,
+        primary_addr,
+        secondary_addr,
+        deposit,
+        10, // timelock until height 10
+        1,
+    )?;
+    println!("  Vault ID          : {vault_id}");
+    println!("  Primary (ML-DSA)  : {}", primary_addr.to_bech32m(net)?);
+    println!("  Secondary (SLH)   : {}", secondary_addr.to_bech32m(net)?);
+    println!("  Vault balance     : {} (timelock until block #10)", format_elv(deposit));
+
+    let unsigned_w = UnsignedVaultWithdrawal::new(
+        chain_id,
+        vault_id,
+        recipient_addr,
+        250_000 * BASE_UNITS_PER_ELV,
+        DEFAULT_MIN_TX_FEE,
+        0,
+        b"Hybrid Quantum Vault release".to_vec(),
+    )?;
+
+    let t_sign = Instant::now();
+    let dual_signed = HybridVaultWithdrawal::sign_dual(unsigned_w, &vault_mldsa, &vault_slhdsa)?;
+    let dual_sign_ms = t_sign.elapsed().as_secs_f64() * 1000.0;
+    let dual_bytes = dual_signed.encode_canonical()?.len();
+
+    // Attack A: Attempt withdrawal before timelock expires (#9 < #10)
+    let err_tl = state
+        .execute_hybrid_vault_withdrawal(&dual_signed, 9, chain_id, DEFAULT_MIN_TX_FEE, proposer_addr)
+        .expect_err("timelocked vault MUST reject early withdrawal");
+    println!("  [BLOCKED @ #9]    : {err_tl}");
+
+    // Attack B: Valid ML-DSA-87 sig, corrupted SLH-DSA sig (simulates broken lattice + stolen ML-DSA key!)
+    let mut broken_slh = dual_signed.clone();
+    broken_slh.secondary_signature[100] ^= 0x01;
+    let err_slh = state
+        .execute_hybrid_vault_withdrawal(&broken_slh, 10, chain_id, DEFAULT_MIN_TX_FEE, proposer_addr)
+        .expect_err("valid ML-DSA-87 alone MUST NOT unlock hybrid vault");
+    println!("  [BLOCKED FORGERY] : Valid ML-DSA-87 + corrupted SLH-DSA -> {err_slh}");
+
+    // Attack C: Valid SLH-DSA sig, corrupted ML-DSA-87 sig
+    let mut broken_ml = dual_signed.clone();
+    broken_ml.primary_signature[100] ^= 0x01;
+    let err_ml = state
+        .execute_hybrid_vault_withdrawal(&broken_ml, 10, chain_id, DEFAULT_MIN_TX_FEE, proposer_addr)
+        .expect_err("valid SLH-DSA alone MUST NOT unlock hybrid vault");
+    println!("  [BLOCKED FORGERY] : Corrupted ML-DSA-87 + valid SLH-DSA -> {err_ml}");
+
+    // Valid Dual-Signed Withdrawal at height #10
+    let t_exec = Instant::now();
+    state.execute_hybrid_vault_withdrawal(
+        &dual_signed,
+        10,
+        chain_id,
+        DEFAULT_MIN_TX_FEE,
+        proposer_addr,
+    )?;
+    let dual_verify_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+    state.verify_supply_invariant()?;
+
+    let remaining_vault = state.hybrid_vaults[&vault_id].balance;
+    println!("  [APPROVED @ #10]  : Dual ML-DSA-87 + SLH-DSA withdrawal executed!");
+    println!("  Dual-sign latency : {:.2} ms | Dual-verify+exec: {:.2} ms | Wire size: {} B", dual_sign_ms, dual_verify_ms, dual_bytes);
+    println!("  Remaining vault   : {}", format_elv(remaining_vault));
+    println!("  Supply invariant  : {} == {} (EXACT)", format_elv(state.total_circulating_supply()?), format_elv(MAX_SUPPLY_ATOMIC));
+    println!("\n========================================================================");
+    println!("  ANTI-RUGPULL VESTING & HYBRID QUANTUM VAULT DEMO PASSED");
+    println!("========================================================================");
+    Ok(())
 }
 
 fn run_demo_m2(custom_dir: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {

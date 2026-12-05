@@ -450,7 +450,7 @@ pub struct SecretKey {
     alg: SignatureAlgorithm,
     bytes: Zeroizing<Vec<u8>>,
     #[cfg(feature = "slh-dsa")]
-    slh_key: Option<SlhDsaPrivateKey>,
+    slh_key: Option<Box<SlhDsaPrivateKey>>,
 }
 
 impl SecretKey {
@@ -485,7 +485,7 @@ impl SecretKey {
                 Ok(Self {
                     alg,
                     bytes: zbytes,
-                    slh_key: Some(SlhDsaPrivateKey::Sha2_256s(sk)),
+                    slh_key: Some(Box::new(SlhDsaPrivateKey::Sha2_256s(sk))),
                 })
             }
             #[cfg(feature = "slh-dsa")]
@@ -497,7 +497,7 @@ impl SecretKey {
                 Ok(Self {
                     alg,
                     bytes: zbytes,
-                    slh_key: Some(SlhDsaPrivateKey::Shake256s(sk)),
+                    slh_key: Some(Box::new(SlhDsaPrivateKey::Shake256s(sk))),
                 })
             }
             #[cfg(not(feature = "slh-dsa"))]
@@ -581,7 +581,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: sk_bytes,
-                        slh_key: Some(SlhDsaPrivateKey::Sha2_256s(sk)),
+                        slh_key: Some(Box::new(SlhDsaPrivateKey::Sha2_256s(sk))),
                     },
                 })
             }
@@ -601,7 +601,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: sk_bytes,
-                        slh_key: Some(SlhDsaPrivateKey::Shake256s(sk)),
+                        slh_key: Some(Box::new(SlhDsaPrivateKey::Shake256s(sk))),
                     },
                 })
             }
@@ -657,7 +657,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: zbytes,
-                        slh_key: Some(SlhDsaPrivateKey::Sha2_256s(sk)),
+                        slh_key: Some(Box::new(SlhDsaPrivateKey::Sha2_256s(sk))),
                     },
                 })
             }
@@ -676,7 +676,7 @@ impl KeyPair {
                     secret: SecretKey {
                         alg,
                         bytes: zbytes,
-                        slh_key: Some(SlhDsaPrivateKey::Shake256s(sk)),
+                        slh_key: Some(Box::new(SlhDsaPrivateKey::Shake256s(sk))),
                     },
                 })
             }
@@ -774,7 +774,7 @@ impl KeyPair {
             seed: Zeroizing::new(rnd.copied().unwrap_or([0u8; 32])),
             used: false,
         };
-        match (self.public.alg, self.secret.slh_key.as_ref()) {
+        match (self.public.alg, self.secret.slh_key.as_deref()) {
             (SignatureAlgorithm::SlhDsaSha2_256s, Some(SlhDsaPrivateKey::Sha2_256s(sk))) => {
                 let sig = sk
                     .try_sign_with_rng(&mut rng, message, context, hedged)

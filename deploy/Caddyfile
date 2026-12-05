@@ -1,0 +1,161 @@
+# ==============================================================================
+# Project Eleva (ELV) — Public Experimental Testnet Caddy v2 Edge Reverse Proxy
+# ==============================================================================
+# NOTICE: EXPERIMENTAL RESEARCH TESTNET ONLY.
+# - Provides automatic Let's Encrypt HTTPS + WSS TLS termination for eleva-rpc.
+# - Keeps raw validator RPC ports (8545) private inside the Docker bridge network.
+# - Enforces a strict 64 KB request body cap matching eleva-rpc's 64 KiB DoS bound.
+#
+# Configure ELEVA_RPC_DOMAIN in deploy/.env before launching:
+#   ELEVA_RPC_DOMAIN=rpc.testnet.yourdomain.com
+# ==============================================================================
+
+{
+	# Optional: set an ACME contact email for Let's Encrypt renewal notices.
+	# email ops@yourdomain.com
+
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 15s
+			idle 120s
+		}
+	}
+}
+
+{$ELEVA_RPC_DOMAIN:rpc.testnet.example.com} {
+	# Strict anti-DoS body size limit matching eleva-rpc's 64 KiB DefaultBodyLimit.
+	request_body {
+		max_size 64KB
+	}
+
+	# Hardened edge security headers.
+	# NOTE: Do NOT add Access-Control-Allow-Origin here — eleva-rpc already emits
+	# CORS headers via tower-http CorsLayer::permissive(); duplicating them breaks browsers.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Live WebSocket event stream (wss://<domain>/ws -> ws://eleva-node-0:8545/ws).
+	# Caddy v2 handles HTTP->WebSocket upgrade headers natively; flush_interval -1
+	# ensures zero-buffering delivery of ChainEvent::NewBlock and PendingTx frames.
+	handle /ws {
+		reverse_proxy eleva-node-0:8545 {
+			flush_interval -1
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# REST API (/api/v1/*), JSON-RPC 2.0 (/rpc), and liveness check (/health).
+	@api_routes path /health /api/v1/* /rpc
+	handle @api_routes {
+		encode zstd gzip
+		reverse_proxy eleva-node-0:8545 {
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# Reject all unmapped paths at the edge before traffic reaches elevad.
+	handle {
+		respond "Not Found" 404
+	}
+
+	log {
+		output stdout
+		format json
+		level INFO
+	}
+}
+
+# ==============================================================================
+# Optional: Expose Read-Only Validator Endpoints (eleva-node-1 .. eleva-node-3)
+# ==============================================================================
+# Useful for inspecting Tendermint BFT consensus parity across all 4 validators
+# from the Block Explorer's RPC Endpoint Switcher without exposing write endpoints.
+#
+# Option A — Path-prefixed read-only endpoints under the SAME domain:
+#   Paste https://rpc.testnet.yourdomain.com/node-1 into the Explorer switcher
+#   (the Explorer's normalizeRpcUrl & deriveWsUrl preserve base paths cleanly).
+#   Add these blocks INSIDE the site block above (before the fallback `handle`):
+#
+# 	handle_path /node-1/* {
+# 		@node1_ro {
+# 			method GET HEAD OPTIONS
+# 			path /health /api/v1/* /ws
+# 		}
+# 		handle @node1_ro {
+# 			reverse_proxy eleva-node-1:8545 {
+# 				flush_interval -1
+# 			}
+# 		}
+# 		handle {
+# 			respond "Method Not Allowed (read-only validator endpoint)" 405
+# 		}
+# 	}
+#
+# 	handle_path /node-2/* {
+# 		@node2_ro {
+# 			method GET HEAD OPTIONS
+# 			path /health /api/v1/* /ws
+# 		}
+# 		handle @node2_ro {
+# 			reverse_proxy eleva-node-2:8545 {
+# 				flush_interval -1
+# 			}
+# 		}
+# 		handle {
+# 			respond "Method Not Allowed (read-only validator endpoint)" 405
+# 		}
+# 	}
+#
+# 	handle_path /node-3/* {
+# 		@node3_ro {
+# 			method GET HEAD OPTIONS
+# 			path /health /api/v1/* /ws
+# 		}
+# 		handle @node3_ro {
+# 			reverse_proxy eleva-node-3:8545 {
+# 				flush_interval -1
+# 			}
+# 		}
+# 		handle {
+# 			respond "Method Not Allowed (read-only validator endpoint)" 405
+# 		}
+# 	}
+#
+# Option B — Dedicated read-only subdomains (create DNS A records for each):
+#
+# node1.testnet.yourdomain.com {
+# 	request_body {
+# 		max_size 64KB
+# 	}
+# 	header {
+# 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+# 		X-Content-Type-Options "nosniff"
+# 		X-Frame-Options "DENY"
+# 		-Server
+# 	}
+# 	@ro_api {
+# 		method GET HEAD OPTIONS
+# 		path /health /api/v1/* /ws
+# 	}
+# 	handle @ro_api {
+# 		reverse_proxy eleva-node-1:8545 {
+# 			flush_interval -1
+# 		}
+# 	}
+# 	handle {
+# 		respond "Method Not Allowed (read-only validator endpoint)" 405
+# 	}
+# }
+# (Repeat identically for node2 -> eleva-node-2:8545 and node3 -> eleva-node-3:8545.)

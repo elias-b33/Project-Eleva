@@ -109,6 +109,7 @@ fn read_world_state_from_txn(
         accounts,
         genesis_supply: meta.genesis_supply,
         total_burned: meta.total_burned,
+        ..WorldState::default()
     })
 }
 

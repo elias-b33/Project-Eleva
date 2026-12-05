@@ -6,8 +6,11 @@ pub mod constants;
 pub mod error;
 pub mod execution;
 pub mod genesis;
+pub mod staking;
 pub mod state;
 pub mod transaction;
+pub mod vault;
+pub mod vesting;
 
 pub use block::{Block, BlockHeader, compute_tx_merkle_root};
 pub use codec::{CanonicalCodec, Decoder, Encoder};
@@ -19,5 +22,15 @@ pub use constants::{
 pub use error::CoreError;
 pub use execution::{ChainConfig, produce_block, validate_and_apply_block};
 pub use genesis::{GenesisAllocation, GenesisConfig};
+pub use staking::{
+    DEFAULT_EQUIVOCATION_SLASH_BPS, DEFAULT_MIN_VALIDATOR_STAKE, DEFAULT_UNBONDING_BLOCKS,
+    MAX_SLASH_BPS, StakingConfig, StakingState, TAG_STAKING_EVIDENCE_LEAF, TAG_STAKING_UNBOND_LEAF,
+    TAG_STAKING_VAL_LEAF, UnbondingEntry, ValidatorStake,
+};
 pub use state::{AccountState, WorldState};
 pub use transaction::{Transaction, TxType, UnsignedTransaction};
+pub use vault::{
+    HybridVault, HybridVaultWithdrawal, MAX_VAULT_WITHDRAWAL_BYTES, TAG_VAULT_ID, TAG_VAULT_LEAF,
+    UnsignedVaultWithdrawal, is_slh_dsa, vault_primary_context, vault_secondary_context,
+};
+pub use vesting::{TAG_VESTING_LEAF, VestingSchedule};

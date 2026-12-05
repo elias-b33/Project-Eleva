@@ -1,4 +1,4 @@
-use eleva_crypto::{Address, CryptoError, Hash384};
+use eleva_crypto::{Address, CryptoError, Hash384, SignatureAlgorithm};
 use thiserror::Error;
 
 /// Errors returned by `eleva-core` encoding, validation, and state execution.
@@ -96,4 +96,94 @@ pub enum CoreError {
 
     #[error("block state_root mismatch: header={header}, computed={computed}")]
     StateRootMismatch { header: Hash384, computed: Hash384 },
+
+    // ---- On-Chain Vesting Locks ----
+    #[error("invalid vesting schedule: {0}")]
+    InvalidVestingSchedule(String),
+
+    #[error("duplicate vesting schedule for beneficiary {0}")]
+    DuplicateVestingSchedule(Address),
+
+    #[error(
+        "vesting lock prevents spend for {address}: available {available}, locked {locked}, required {required}"
+    )]
+    VestingLocked {
+        address: Address,
+        available: u64,
+        locked: u64,
+        required: u64,
+    },
+
+    // ---- Native Hybrid Quantum Vaults (ML-DSA-87 + SLH-DSA) ----
+    #[error("invalid hybrid vault {role} signature algorithm: {alg:?}")]
+    InvalidVaultAlgorithm {
+        role: &'static str,
+        alg: SignatureAlgorithm,
+    },
+
+    #[error("hybrid vault already exists: {0}")]
+    DuplicateVault(Hash384),
+
+    #[error("hybrid vault not found: {0}")]
+    VaultNotFound(Hash384),
+
+    #[error("hybrid vault ID mismatch: expected {expected}, got {actual}")]
+    VaultIdMismatch { expected: Hash384, actual: Hash384 },
+
+    #[error("primary ML-DSA-87 public key does not derive vault primary address")]
+    VaultPrimaryAddressMismatch,
+
+    #[error("secondary SLH-DSA public key does not derive vault secondary address")]
+    VaultSecondaryAddressMismatch,
+
+    #[error(
+        "hybrid vault {vault_id} is timelocked until height {unlock_height} (current height {current_height})"
+    )]
+    VaultTimelocked {
+        vault_id: Hash384,
+        current_height: u64,
+        unlock_height: u64,
+    },
+
+    #[error("invalid nonce for hybrid vault {vault_id}: expected {expected}, got {actual}")]
+    InvalidVaultNonce {
+        vault_id: Hash384,
+        expected: u64,
+        actual: u64,
+    },
+
+    #[error(
+        "insufficient balance in hybrid vault {vault_id}: balance {balance}, required {required}"
+    )]
+    InsufficientVaultBalance {
+        vault_id: Hash384,
+        balance: u64,
+        required: u64,
+    },
+
+    // ---- Proof-of-Stake Staking, Delegation & Slashing ----
+    #[error("invalid staking configuration: {0}")]
+    InvalidStakingConfig(String),
+
+    #[error("validator public key does not derive validator address")]
+    ValidatorAddressMismatch,
+
+    #[error("validator not found: {0}")]
+    ValidatorNotFound(Address),
+
+    #[error("validator {0} is permanently jailed")]
+    ValidatorJailed(Address),
+
+    #[error(
+        "insufficient stake for {staker} on validator {validator}: staked {staked}, required {required}"
+    )]
+    InsufficientStake {
+        staker: Address,
+        validator: Address,
+        staked: u64,
+        required: u64,
+    },
+
+    #[error("equivocation evidence already processed: {0}")]
+    DuplicateEquivocationEvidence(Hash384),
 }

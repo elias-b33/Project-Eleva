@@ -89,6 +89,12 @@ Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
 
 ## Changelog
 
+### 2026-12-05 — Paths 1–4 Major Upgrades Completed & Pushed (94/94 Rust Tests Passing)
+- **Path 1 (CI & Tier-1 Showcase)**: Added `.github/workflows/ci.yml` (Rust workspace, SLH-DSA, Tauri wallet, Next.js explorer, Docker Compose validation, `cargo-audit`), `.github/workflows/release.yml` (Linux/Windows/macOS binaries + SHA-384 checksums + Tauri bundles), `LICENSE-MIT`, `CONTRIBUTING.md`, live browser-verified dark Explorer screenshot (`docs/assets/explorer-dashboard.png`), and showcase `README.md`.
+- **Path 2 (Anti-Rugpull Vesting & Hybrid Quantum Vaults)**: Enabled NIST FIPS 205 `SLH-DSA` by default with dev-profile crypto optimization (`2.62s` full SLH-DSA test runtime); implemented consensus-enforced `VestingSchedule` locks, native `HybridVault` (`ML-DSA-87 + SLH-DSA-SHA2-256s` dual-signature + timelock, measured `0.90 ms` dual-verify + exec, `37,240 B` wire payload), and `eleva-cli demo-vault`.
+- **Path 3 (PoS Staking, Slashing & Crash-Safe BFT WAL)**: Implemented on-chain PoS validator staking, delegation, unbonding, automatic 20% equivocation slashing & permanent jailing (`verify_and_slash_equivocation`, `validator_set_from_pos_state`), and fsynced SHA-384-authenticated `ConsensusWal` (`bft.wal`) wired into `elevad testnet` (**12/12** consensus tests, **86** workspace tests + **8** Tauri tests = **94/94** passing, 0 clippy warnings).
+- **Path 4 (Public Testnet Deployment Pack)**: Added `apps/explorer/vercel.json`, `deploy/Caddyfile` (automatic HTTPS/WSS + 64 KiB cap), `deploy/docker-compose.public-testnet.yml` (schema-validated), `deploy/.env.example`, and `deploy/PUBLIC_TESTNET_GUIDE.md`.
+
 ### 2026-12-05 — Milestone M6 Completed & Pushed
 - Added optional **NIST FIPS 205 SLH-DSA** secondary signature agility (`fips205 0.5.0`, `--features slh-dsa`) supporting `SLH-DSA-SHA2-256s` (`0x02`) and `SLH-DSA-SHAKE-256s` (`0x03`) across keygen, signing, verification, Bech32m addresses, HD derivation, and Argon2id+AES-256-GCM keystores.
 - Added `proptest 1.12.0` property-based suites (`property_invariants.rs`), 6,400+ stable-Rust structured fuzz mutations (`fuzz_corpus_regression.rs`), and 4 standalone `cargo-fuzz` targets under `fuzz/`.

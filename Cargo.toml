@@ -64,6 +64,21 @@ proptest = "=1.12.0"
 criterion = "=0.8.2"
 sysinfo = "=0.40.5"
 
+[profile.dev.package.fips204]
+opt-level = 3
+
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
 [profile.release]
 # Keep integer overflow checks enabled even in release builds (security > raw speed)
 overflow-checks = true

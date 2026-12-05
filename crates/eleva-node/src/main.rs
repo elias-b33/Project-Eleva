@@ -467,12 +467,14 @@ async fn run_testnet_validator(
 
     std::fs::create_dir_all(&data_dir)?;
     let db_path = data_dir.join(LEDGER_DB_FILENAME);
+    let wal_path = data_dir.join("bft.wal");
     let store = Arc::new(RedbLedgerStore::open_or_create(&db_path)?);
-    let mut engine = TendermintEngine::initialize_or_load(
+    let mut engine = TendermintEngine::initialize_or_load_with_wal(
         Arc::clone(&store),
         &genesis,
         validators,
         local_kp,
+        &wal_path,
     )?;
 
     let mut mp_cfg = MempoolConfig::new(Network::Testnet.chain_id());

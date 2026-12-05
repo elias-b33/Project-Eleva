@@ -1,0 +1,263 @@
+# Project Eleva (`ELV`) — Public Experimental Testnet Deployment Guide
+
+Deploy a live 4-node **Tendermint BFT** post-quantum testnet (**NIST FIPS 204 ML-DSA-87** + **SHA-384**) with automatic **HTTPS / WSS** and a free **Vercel Block Explorer** in ~5 minutes.
+
+> **EXPERIMENTAL RESEARCH TESTNET DISCLAIMER**
+> Project Eleva is experimental research software intended **strictly for testnet / devnet evaluation**.
+> - Testnet `ELV` (`telv1…` addresses) carries **zero real-world monetary value**.
+> - The 4-node Docker testnet uses **deterministic testnet validator keys** and has **not** undergone an external third-party security audit.
+> - `MainnetReserved` is not launched. **Never** represent testnet funds as real value or deploy this stack for production custody.
+
+---
+
+## Architecture Overview
+
+```text
+  Users / Wallets / Vercel Explorer (apps/explorer)
+               │  HTTPS (REST /api/v1/*, JSON-RPC /rpc, /health)
+               │  WSS   (WebSocket /ws live events)
+               ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │  Ubuntu 24.04 VPS (UFW: 22, 80, 443, 9000/tcp ONLY)      │
+  │                                                          │
+  │  ┌────────────────────────────────────────────────────┐  │
+  │  │  Caddy v2 (eleva-caddy)                            │  │
+  │  │  • Ports 80/443 (Auto Let's Encrypt TLS + WSS)     │  │
+  │  │  • 64 KB request body cap + HSTS / security headers│  │
+  │  └────────────────────────┬───────────────────────────┘  │
+  │                           │ Private Docker Bridge        │
+  │                           │ (172.28.0.0/24 — RPC 8545    │
+  │                           │  never exposed to host)      │
+  │                           ▼                              │
+  │  eleva-node-0 (172.28.0.10, P2P 9000/tcp public)         │
+  │     ├── eleva-node-1 (172.28.0.11)                       │
+  │     ├── eleva-node-2 (172.28.0.12)                       │
+  │     └── eleva-node-3 (172.28.0.13)                       │
+  │  4 Validators · Quorum = 3 · ML-DSA-87 QCs · redb vols   │
+  └──────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Step 1: Provision an Ubuntu 24.04 VPS & Point DNS (~1 min)
+
+### 1.1 Create the VPS
+Provision a small **Ubuntu 24.04 LTS** cloud server from any provider (Hetzner, DigitalOcean, Vultr, Linode/Akamai, AWS Lightsail, etc.):
+- **CPU / RAM:** `2 vCPU / 4 GB RAM` (typically **\$10–\$20/month**, or ~\$5–\$10/month on Hetzner)
+- **Disk:** `40 GB+ SSD` (for Rust release build cache + persistent `redb` ledger volumes)
+- **SSH access:** Add your SSH public key during creation.
+
+Note the VPS's public IPv4 address (for example, `203.0.113.42`).
+
+### 1.2 Create the DNS `A` Record
+In your domain registrar / DNS provider (Cloudflare, Namecheap, Route 53, Porkbun, etc.), add an **`A` record**:
+
+| Type | Name / Host | Value / Target | Proxy Status | TTL |
+| --- | --- | --- | --- | --- |
+| `A` | `rpc.testnet` *(yields `rpc.testnet.yourdomain.com`)* | `<YOUR_VPS_PUBLIC_IP>` | **DNS Only** (gray cloud if using Cloudflare) | Auto / 300s |
+
+> **Tip:** If you use Cloudflare, set the record to **DNS Only (unproxied)** so Caddy can issue Let's Encrypt TLS certificates directly and terminate WebSocket (`/ws`) traffic cleanly without Cloudflare proxy limits.
+
+Verify DNS propagation from your local machine before continuing:
+
+```bash
+dig +short A rpc.testnet.yourdomain.com
+# Expected output: <YOUR_VPS_PUBLIC_IP>
+```
+
+---
+
+## Step 2: Configure Firewall & Launch the 4-Node Testnet (~2 min)
+
+SSH into your VPS:
+
+```bash
+ssh root@<YOUR_VPS_PUBLIC_IP>
+```
+
+### 2.1 Lock Down the Firewall First (UFW)
+Allow **only** SSH (`22/tcp`), HTTP/HTTPS (`80/tcp`, `443/tcp`, `443/udp`), and libp2p P2P (`9000/tcp`):
+
+```bash
+apt-get update && apt-get install -y ufw git curl ca-certificates
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow 22/tcp comment 'SSH'
+ufw allow 80/tcp comment 'Caddy ACME HTTP-01 + HTTPS redirect'
+ufw allow 443/tcp comment 'Caddy HTTPS + WSS'
+ufw allow 443/udp comment 'Caddy HTTP/3 QUIC (optional)'
+ufw allow 9000/tcp comment 'Eleva validator-0 libp2p P2P'
+ufw --force enable
+ufw status verbose
+```
+
+> **Why raw RPC port `8545` stays safe:** Docker can bypass UFW for published ports, so `deploy/docker-compose.public-testnet.yml` intentionally **never publishes port `8545`** to the host. All RPC/WS traffic must pass through Caddy on `443` with TLS and the 64 KB body limit.
+
+### 2.2 Install Docker Engine & Docker Compose Plugin
+If Docker is not already installed on your Ubuntu 24.04 VPS:
+
+```bash
+curl -fsSL https://get.docker.com | sh
+docker --version
+docker compose version
+```
+
+### 2.3 Clone the Repository & Configure `deploy/.env`
+
+```bash
+git clone <YOUR_ELEVA_REPO_URL> eleva
+cd eleva
+cp deploy/.env.example deploy/.env
+```
+
+Edit `deploy/.env` and replace the placeholder domain with your real DNS hostname (bare hostname only — **no** `https://`, **no** trailing slash):
+
+```env
+ELEVA_RPC_DOMAIN=rpc.testnet.yourdomain.com
+RUST_LOG=info
+```
+
+### 2.4 Build & Launch the 4-Node Tendermint BFT Testnet + Automatic HTTPS/WSS
+
+Run from the **repository root**:
+
+```bash
+docker compose -f deploy/docker-compose.public-testnet.yml up -d --build
+```
+
+> **Note:** The first build compiles `elevad` and `eleva-cli` in release mode inside Docker (`docker/Dockerfile`) and takes a few minutes depending on VPS CPU. Subsequent restarts reuse the compiled image and start in seconds.
+
+Confirm all 5 containers (`eleva-node-0`..`eleva-node-3` and `eleva-caddy`) report **`healthy`**:
+
+```bash
+docker compose -f deploy/docker-compose.public-testnet.yml ps
+```
+
+Inspect Caddy TLS certificate issuance and BFT block finalization logs:
+
+```bash
+docker compose -f deploy/docker-compose.public-testnet.yml logs -f caddy eleva-node-0
+```
+
+Press `Ctrl+C` to stop tailing logs (containers remain running in the background).
+
+---
+
+## Step 3: Deploy the Block Explorer for Free on Vercel (~1 min)
+
+`apps/explorer` includes a preconfigured [`apps/explorer/vercel.json`](../apps/explorer/vercel.json) targeting Next.js 16 with hardened browser security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: DENY`).
+
+1. Push your repository to GitHub, GitLab, or Bitbucket.
+2. Open [vercel.com/new](https://vercel.com/new) and **Import** the repository.
+3. Configure the project settings:
+   - **Framework Preset:** `Next.js` (auto-detected)
+   - **Root Directory:** click **Edit** and select `apps/explorer`
+4. Expand **Environment Variables** and add:
+
+   | Key | Value | Environments |
+   | --- | --- | --- |
+   | `NEXT_PUBLIC_ELEVA_RPC_URL` | `https://rpc.testnet.yourdomain.com` | Production, Preview, Development |
+
+5. Click **Deploy**.
+
+Once deployed, open your `*.vercel.app` (or custom domain) Explorer URL:
+- The Explorer automatically connects over HTTPS to `https://rpc.testnet.yourdomain.com/api/v1/*`.
+- It automatically upgrades to live WebSocket streaming at `wss://rpc.testnet.yourdomain.com/ws` for real-time `NewBlock` and `PendingTx` updates.
+- Visitors can also paste custom endpoints into the header **RPC Endpoint Switcher** (or reset back to your public default).
+
+---
+
+## Step 4: Verify Live HTTPS, Live WSS & Security Hygiene (~1 min)
+
+Run these checks from your local computer (not the VPS) to verify public reachability end-to-end.
+
+### 4.1 Verify HTTPS Health & Security Headers
+
+```bash
+curl -iS https://rpc.testnet.yourdomain.com/health
+```
+
+Confirm:
+- `HTTP/2 200` with a valid Let's Encrypt certificate
+- `strict-transport-security`, `x-content-type-options: nosniff`, `x-frame-options: DENY`
+- JSON payload showing `"status":"ok"`, `"network":"Testnet"`, and live `"tip_height"`.
+
+### 4.2 Verify Live Chain Status (`/api/v1/status`) & JSON-RPC 2.0 (`/rpc`)
+
+```bash
+curl -fsS https://rpc.testnet.yourdomain.com/api/v1/status | python3 -m json.tool
+```
+
+Confirm:
+- `"network": "Testnet"`
+- `"active_peers"` is `3` (all 4 BFT validators peered)
+- `"tip_height"` advances steadily every few seconds as Tendermint BFT finalizes blocks with ML-DSA-87 QCs.
+
+Verify JSON-RPC 2.0 on `/rpc`:
+
+```bash
+curl -fsS -X POST https://rpc.testnet.yourdomain.com/rpc \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"eleva_getStatus","params":{}}'
+```
+
+### 4.3 Verify Live WebSocket Event Stream (`wss://.../ws`)
+
+Using **Node.js 22+** (zero extra installs):
+
+```bash
+node -e '
+const ws = new WebSocket("wss://rpc.testnet.yourdomain.com/ws");
+ws.addEventListener("open", () => console.log("Connected to live Eleva WSS stream"));
+ws.addEventListener("message", (ev) => { console.log("Event:", ev.data); ws.close(); });
+ws.addEventListener("error", (err) => { console.error("WS error:", err); process.exit(1); });
+'
+```
+
+*(Alternatively, using `wscat`: `npx --yes wscat -c wss://rpc.testnet.yourdomain.com/ws`.)*
+
+Within a few seconds, you should receive a live JSON `{"type":"NewBlock", ...}` frame!
+
+### 4.4 Verify Anti-DoS 64 KB Body Cap & Edge 404 Filtering
+
+```bash
+# Unmapped paths should be rejected at Caddy with HTTP 404:
+curl -s -o /dev/null -w "%{http_code}\n" https://rpc.testnet.yourdomain.com/wp-admin
+# Expected: 404
+
+# Oversized payloads (> 64 KB) should be rejected at Caddy with HTTP 413:
+python3 -c 'print("A" * 70000)' | curl -s -o /dev/null -w "%{http_code}\n" \
+  -X POST https://rpc.testnet.yourdomain.com/rpc \
+  -H "Content-Type: application/json" --data-binary @-
+# Expected: 413
+```
+
+---
+
+## Security Hygiene Checklist
+
+- [ ] **Firewall (UFW):** Only ports `22/tcp`, `80/tcp`, `443/tcp` (+ optional `443/udp`), and `9000/tcp` are open. Port `8545` is **never** publicly exposed.
+- [ ] **SSH hardening:** Disable password SSH login (`PasswordAuthentication no` in `/etc/ssh/sshd_config`) and use SSH keys only.
+- [ ] **Automatic OS updates:** Enable `unattended-upgrades` (`apt-get install -y unattended-upgrades && dpkg-reconfigure -f noninteractive unattended-upgrades`).
+- [ ] **Log & resource caps:** Already enforced in `deploy/docker-compose.public-testnet.yml` (`mem_limit`, `cpus`, and JSON log rotation `20m × 5` per container).
+- [ ] **Faucet & rate limits:** `eleva-rpc` enforces built-in per-address faucet cooldowns (60s default), write rate limits, and a 64 KiB body cap, backed by Caddy's edge 64 KB cap.
+- [ ] **Experimental disclaimer:** Clearly communicate to all testnet users that this is an experimental research testnet with zero real monetary value and deterministic validator keys.
+
+---
+
+## Day-2 Operations & Troubleshooting
+
+| Task | Command (run from repository root on the VPS) |
+| --- | --- |
+| Check container health | `docker compose -f deploy/docker-compose.public-testnet.yml ps` |
+| Tail live BFT & proxy logs | `docker compose -f deploy/docker-compose.public-testnet.yml logs -f --tail=100` |
+| Restart stack (keeps chain + TLS certs) | `docker compose -f deploy/docker-compose.public-testnet.yml restart` |
+| Rebuild after `git pull` (keeps chain + TLS certs) | `docker compose -f deploy/docker-compose.public-testnet.yml up -d --build` |
+| Validate compose config | `docker compose -f deploy/docker-compose.public-testnet.yml config -q` |
+| Wipe chain state & reset testnet (**destructive**) | `docker compose -f deploy/docker-compose.public-testnet.yml down -v` *(note: also clears `caddy-data` TLS cert cache)* |
+
+### Common Issues
+
+- **HTTPS certificate fails to issue:** Confirm `dig +short A <ELEVA_RPC_DOMAIN>` returns your VPS public IP, ports `80/tcp` and `443/tcp` are open in both UFW and your cloud provider's security group, and Cloudflare proxying (orange cloud) is disabled. Check `docker compose -f deploy/docker-compose.public-testnet.yml logs caddy`.
+- **Explorer shows "Offline / Disconnected":** Verify `NEXT_PUBLIC_ELEVA_RPC_URL` in Vercel is set to `https://rpc.testnet.yourdomain.com` (with `https://` — browsers block mixed `http://` requests from an `https://` Vercel origin), then trigger a Vercel redeploy so Next.js bakes the updated `NEXT_PUBLIC_*` variable into the client bundle.
+- **Want to expose read-only validators `node-1`..`node-3`?** See the ready-to-uncomment read-only templates at the bottom of [`deploy/Caddyfile`](./Caddyfile).

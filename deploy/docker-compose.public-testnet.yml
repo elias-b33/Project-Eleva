@@ -1,0 +1,206 @@
+# ==============================================================================
+# Project Eleva (ELV) — Public Experimental 4-Node Tendermint BFT Testnet Stack
+# ==============================================================================
+# NOTICE: EXPERIMENTAL RESEARCH TESTNET ONLY.
+# - Uses deterministic testnet validator keys & test ELV supply (ZERO real value).
+# - Runs 4 Tendermint BFT validators (n = 4, quorum = 3, tolerates f = 1 fault)
+#   authenticated with NIST FIPS 204 ML-DSA-87 Quorum Certificates over libp2p.
+# - NOT production-ready and NOT externally security audited.
+# - Raw node RPC ports (8545) remain strictly private inside the Docker bridge
+#   network; ONLY Caddy HTTPS/WSS (80/443) and validator-0 P2P (9000/tcp) are
+#   published to the host.
+#
+# Setup & Usage (from repository root):
+#   cp deploy/.env.example deploy/.env
+#   # Edit deploy/.env to set ELEVA_RPC_DOMAIN=rpc.testnet.yourdomain.com
+#   docker compose -f deploy/docker-compose.public-testnet.yml up -d --build
+#
+# Validate compose schema without starting containers:
+#   docker compose -f deploy/docker-compose.public-testnet.yml config -q
+# ==============================================================================
+
+name: eleva-public-testnet
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-eleva-common: &eleva-common
+  image: eleva-node:testnet
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  restart: unless-stopped
+  environment:
+    RUST_LOG: ${RUST_LOG:-info}
+  mem_limit: 768m
+  cpus: 0.75
+  logging: *default-logging
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8545/health"]
+    interval: 10s
+    timeout: 3s
+    retries: 10
+    start_period: 15s
+
+services:
+  eleva-node-0:
+    <<: *eleva-common
+    container_name: eleva-node-0
+    command:
+      - testnet
+      - --validator-index
+      - "0"
+      - --validator-count
+      - "4"
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - /ip4/0.0.0.0/tcp/9000
+      - --rpc-addr
+      - 0.0.0.0:8545
+    ports:
+      # Public libp2p P2P listener so external testnet peers can connect & sync.
+      # RPC port 8545 is intentionally NOT published; traffic enters only via Caddy.
+      - "9000:9000/tcp"
+    volumes:
+      - eleva-node-0-data:/data
+    networks:
+      eleva-testnet:
+        ipv4_address: 172.28.0.10
+
+  eleva-node-1:
+    <<: *eleva-common
+    container_name: eleva-node-1
+    depends_on:
+      eleva-node-0:
+        condition: service_healthy
+    command:
+      - testnet
+      - --validator-index
+      - "1"
+      - --validator-count
+      - "4"
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - /ip4/0.0.0.0/tcp/9000
+      - --rpc-addr
+      - 0.0.0.0:8545
+      - --bootnode
+      - /ip4/172.28.0.10/tcp/9000
+    volumes:
+      - eleva-node-1-data:/data
+    networks:
+      eleva-testnet:
+        ipv4_address: 172.28.0.11
+
+  eleva-node-2:
+    <<: *eleva-common
+    container_name: eleva-node-2
+    depends_on:
+      eleva-node-0:
+        condition: service_healthy
+    command:
+      - testnet
+      - --validator-index
+      - "2"
+      - --validator-count
+      - "4"
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - /ip4/0.0.0.0/tcp/9000
+      - --rpc-addr
+      - 0.0.0.0:8545
+      - --bootnode
+      - /ip4/172.28.0.10/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.11/tcp/9000
+    volumes:
+      - eleva-node-2-data:/data
+    networks:
+      eleva-testnet:
+        ipv4_address: 172.28.0.12
+
+  eleva-node-3:
+    <<: *eleva-common
+    container_name: eleva-node-3
+    depends_on:
+      eleva-node-0:
+        condition: service_healthy
+    command:
+      - testnet
+      - --validator-index
+      - "3"
+      - --validator-count
+      - "4"
+      - --data-dir
+      - /data
+      - --p2p-listen
+      - /ip4/0.0.0.0/tcp/9000
+      - --rpc-addr
+      - 0.0.0.0:8545
+      - --bootnode
+      - /ip4/172.28.0.10/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.11/tcp/9000
+      - --bootnode
+      - /ip4/172.28.0.12/tcp/9000
+    volumes:
+      - eleva-node-3-data:/data
+    networks:
+      eleva-testnet:
+        ipv4_address: 172.28.0.13
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: eleva-caddy
+    restart: unless-stopped
+    depends_on:
+      eleva-node-0:
+        condition: service_healthy
+    environment:
+      ELEVA_RPC_DOMAIN: ${ELEVA_RPC_DOMAIN:-rpc.testnet.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    mem_limit: 256m
+    cpus: 0.50
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks:
+      - eleva-testnet
+
+networks:
+  eleva-testnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  eleva-node-0-data:
+  eleva-node-1-data:
+  eleva-node-2-data:
+  eleva-node-3-data:
+  caddy-data:
+  caddy-config:

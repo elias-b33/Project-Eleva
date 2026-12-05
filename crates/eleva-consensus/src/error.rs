@@ -47,4 +47,10 @@ pub enum ConsensusError {
 
     #[error("invalid equivocation evidence: {0}")]
     InvalidEquivocationEvidence(String),
+
+    #[error("consensus WAL I/O error: {0}")]
+    WalIo(String),
+
+    #[error("corrupted consensus WAL: {0}")]
+    CorruptedWal(String),
 }

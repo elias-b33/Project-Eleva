@@ -55,7 +55,12 @@ pub fn produce_block(
         if !seen_txids.insert(txid) {
             return Err(CoreError::DuplicateTransaction(txid));
         }
-        let fee = staged.apply_transaction(tx, config.chain_id, config.min_tx_fee)?;
+        let fee = staged.apply_transaction_at_height(
+            tx,
+            next_height,
+            config.chain_id,
+            config.min_tx_fee,
+        )?;
         total_fees = total_fees
             .checked_add(fee)
             .ok_or(CoreError::ArithmeticOverflow)?;
@@ -197,7 +202,12 @@ pub fn validate_and_apply_block(
         if !seen_txids.insert(txid) {
             return Err(CoreError::DuplicateTransaction(txid));
         }
-        let fee = staged.apply_transaction(tx, config.chain_id, config.min_tx_fee)?;
+        let fee = staged.apply_transaction_at_height(
+            tx,
+            h.height,
+            config.chain_id,
+            config.min_tx_fee,
+        )?;
         computed_fees = computed_fees
             .checked_add(fee)
             .ok_or(CoreError::ArithmeticOverflow)?;

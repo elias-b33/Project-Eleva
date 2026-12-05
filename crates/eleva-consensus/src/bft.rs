@@ -11,20 +11,25 @@
 
 use crate::error::ConsensusError;
 use crate::types::{ConsensusMode, FinalityStatus, SealedBlock};
+use crate::wal::ConsensusWal;
 use eleva_core::{
     Block, CanonicalCodec, ChainConfig, CoreError, Decoder, Encoder, GenesisConfig,
     PROTOCOL_VERSION_V1, Transaction, WorldState, produce_block, validate_and_apply_block,
 };
 use eleva_crypto::{
     ADDRESS_RAW_LEN, Address, Hash384, KeyPair, ML_DSA_87_SIG_LEN, PublicKey, Signature,
-    SignatureAlgorithm, TAG_VOTE, tagged_hash, vote_signing_context,
+    SignatureAlgorithm, TAG_VOTE, tagged_hash, tagged_hash_parts, vote_signing_context,
 };
 use eleva_storage::LedgerStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 /// Hard cap on validator count in wire decoding (anti-DoS bound).
 pub const MAX_VALIDATORS: usize = 128;
+
+/// Domain separation tag for canonical equivocation evidence digests.
+pub const TAG_EQUIVOCATION_EVIDENCE: &str = "EQUIVOCATION_EVIDENCE";
 
 /// Single validator entry in a BFT validator set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,6 +479,60 @@ impl EquivocationEvidence {
         self.vote_b.verify(validators, expected_chain_id)?;
         Ok(self.vote_a.validator)
     }
+
+    /// Computes a deterministic, order-independent SHA-384 digest over the two conflicting votes.
+    ///
+    /// Orders `vote_a` and `vote_b` canonically by their vote hashes so swapping
+    /// `(vote_a, vote_b)` -> `(vote_b, vote_a)` produces the exact same digest.
+    pub fn canonical_hash(&self) -> Result<Hash384, CoreError> {
+        let hash_a = self.vote_a.hash()?;
+        let hash_b = self.vote_b.hash()?;
+        let (first, second) = if hash_a <= hash_b {
+            (hash_a, hash_b)
+        } else {
+            (hash_b, hash_a)
+        };
+        Ok(tagged_hash_parts(
+            TAG_EQUIVOCATION_EVIDENCE,
+            &[first.as_bytes(), second.as_bytes()],
+        ))
+    }
+}
+
+/// Derives the active Tendermint BFT [`ValidatorSet`] directly from on-chain Proof-of-Stake
+/// [`WorldState`] (non-jailed validators meeting `min_validator_stake` with whole-ELV voting power).
+#[allow(clippy::result_large_err)]
+pub fn validator_set_from_pos_state(state: &WorldState) -> Result<ValidatorSet, ConsensusError> {
+    let active = state.active_pos_validators();
+    let mut infos = Vec::with_capacity(active.len());
+    for (expected_addr, pubkey_bytes, voting_power) in active {
+        let pk = PublicKey::from_bytes(SignatureAlgorithm::MlDsa87, pubkey_bytes)?;
+        let info = ValidatorInfo::new(pk, voting_power)?;
+        if info.address != expected_addr {
+            return Err(ConsensusError::InvalidValidatorSet(format!(
+                "PoS validator address mismatch: state has {expected_addr}, pubkey derives {}",
+                info.address
+            )));
+        }
+        infos.push(info);
+    }
+    ValidatorSet::new(infos)
+}
+
+/// Cryptographically verifies Byzantine [`EquivocationEvidence`] against `validators` and `chain_id`,
+/// derives an order-independent canonical `evidence_hash`, and executes automated on-chain PoS
+/// slashing and permanent jailing via [`WorldState::slash_validator_equivocation`].
+#[allow(clippy::result_large_err)]
+pub fn verify_and_slash_equivocation(
+    state: &mut WorldState,
+    evidence: &EquivocationEvidence,
+    validators: &ValidatorSet,
+    chain_id: u64,
+) -> Result<(Address, u64), ConsensusError> {
+    let culprit = evidence.verify(validators, chain_id)?;
+    let evidence_hash = evidence.canonical_hash()?;
+    let slashed_amount = state.slash_validator_equivocation(culprit, evidence_hash)?;
+    Ok((culprit, slashed_amount))
 }
 
 /// Tendermint BFT block proposal signed by the designated round proposer.
@@ -760,8 +819,9 @@ pub struct TendermintEngine<S: LedgerStore> {
     // Persisted QCs for finalized heights (for peer block sync)
     qcs_by_height: HashMap<u64, QuorumCertificate>,
 
-    // Anti-self-equivocation guard & captured Byzantine evidence
+    // Anti-self-equivocation guard, optional crash-safe WAL & captured Byzantine evidence
     own_signed_votes: HashMap<(u64, u32, VoteType), Option<Hash384>>,
+    wal: Option<ConsensusWal>,
     equivocations: Vec<EquivocationEvidence>,
 }
 
@@ -775,10 +835,47 @@ impl<S: LedgerStore> TendermintEngine<S> {
         validators: ValidatorSet,
         local_keypair: KeyPair,
     ) -> Result<Self, ConsensusError> {
+        Self::initialize_or_load_internal(store, genesis_config, validators, local_keypair, None)
+    }
+
+    /// Initializes or cold-loads the Tendermint BFT engine with a persistent crash-safe
+    /// [`ConsensusWal`] at `wal_path`, restoring all previously signed votes into the
+    /// anti-self-equivocation guard before any new round can execute.
+    pub fn initialize_or_load_with_wal(
+        store: S,
+        genesis_config: &GenesisConfig,
+        validators: ValidatorSet,
+        local_keypair: KeyPair,
+        wal_path: impl AsRef<Path>,
+    ) -> Result<Self, ConsensusError> {
+        Self::initialize_or_load_internal(
+            store,
+            genesis_config,
+            validators,
+            local_keypair,
+            Some(wal_path.as_ref()),
+        )
+    }
+
+    fn initialize_or_load_internal(
+        store: S,
+        genesis_config: &GenesisConfig,
+        validators: ValidatorSet,
+        local_keypair: KeyPair,
+        wal_path: Option<&Path>,
+    ) -> Result<Self, ConsensusError> {
         let local_address = Address::from_public_key(local_keypair.public_key());
         if !validators.contains(&local_address) {
             return Err(ConsensusError::UnknownValidator(local_address));
         }
+
+        let (wal, own_signed_votes) = match wal_path {
+            Some(path) => {
+                let (opened_wal, persisted_votes) = ConsensusWal::open_or_create(path)?;
+                (Some(opened_wal), persisted_votes)
+            }
+            None => (None, HashMap::new()),
+        };
 
         let (genesis_block, genesis_state) = genesis_config.build_genesis()?;
         let expected_genesis_hash = genesis_block.hash()?;
@@ -831,7 +928,8 @@ impl<S: LedgerStore> TendermintEngine<S> {
             prevotes: HashMap::new(),
             precommits: HashMap::new(),
             qcs_by_height: HashMap::new(),
-            own_signed_votes: HashMap::new(),
+            own_signed_votes,
+            wal,
             equivocations: Vec::new(),
         })
     }
@@ -1322,6 +1420,9 @@ impl<S: LedgerStore> TendermintEngine<S> {
             block_hash,
             &self.local_keypair,
         )?;
+        if let Some(ref mut wal) = self.wal {
+            wal.append_signed_vote(self.height, self.round, vote_type, block_hash)?;
+        }
         self.own_signed_votes.insert(key, block_hash);
 
         // Record our own vote locally as well.

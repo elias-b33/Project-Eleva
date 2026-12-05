@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["slh-dsa"]
 slh-dsa = ["dep:fips205"]
 
 [dependencies]
