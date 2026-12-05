@@ -1,0 +1,25 @@
+[package]
+name = "eleva-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fips204 = { workspace = true }
+sha2 = { workspace = true }
+hkdf = { workspace = true }
+argon2 = { workspace = true }
+aes-gcm = { workspace = true }
+zeroize = { workspace = true }
+bech32 = { workspace = true }
+bip39 = { workspace = true }
+getrandom = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+ml-dsa = { workspace = true }
+tempfile = { workspace = true }

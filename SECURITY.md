@@ -1,0 +1,44 @@
+# Project Eleva (`ELV`) — Security Policy & Controls Inventory
+
+## 1. Honest Security Posture
+
+- Project Eleva is an **experimental, open-source Layer 1 blockchain** built for cryptographic research, education, and local/testnet validation.
+- It is **not production-ready**, has **not** been independently audited by a third-party cryptography firm, and must **never** be used to secure real-world monetary value.
+- We explicitly reject exaggerated security marketing: Project Eleva is **not** "NSA-proof", **not** "unhackable", and **not** immune to undiscovered software bugs, side-channel leakage, or future cryptanalytic breakthroughs.
+
+---
+
+## 2. Implemented vs. Proposed Security Controls
+
+| Domain | Implemented Controls (M0–M2) | Proposed / Planned Controls (M3–M6) |
+| :--- | :--- | :--- |
+| **Signatures** | NIST FIPS 204 **ML-DSA-87** (`fips204`) with context separation (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`); ACVP vector tests + differential cross-check against RustCrypto `ml-dsa` | Optional NIST FIPS 205 **SLH-DSA** secondary scheme (M6); future swap to formally verified `libcrux-ml-dsa` |
+| **Hashing & Addresses** | **SHA-384** domain-separated tagged hashing; Bech32m addresses binding `version` + `alg_id` + pubkey hash | — |
+| **Wallet Key Hygiene** | OS CSPRNG entropy, BIP-39 24-word mnemonic, HKDF-SHA384 derivation, Argon2id + AES-256-GCM encrypted keystore, `Zeroizing` drop wipe, redacted `Debug` | Tauri v2 Rust-only signing boundary (no keys in JS/WebView), lock timeout, backup verification UX (M5) |
+| **Accounting & State** | Strict `u64`/`u128` checked math, release `overflow-checks = true`, zero floats, no mint opcode, staged state transition, global supply invariant checked on every block & boot | Property-based `proptest` fuzzing of monetary invariants across random transaction sequences (M6) |
+| **Serialization & Parsing** | Canonical ECBE binary encoding, pre-allocation bounds (`MAX_TX_BYTES`, `MAX_BLOCK_BYTES`, `MAX_MEMO_BYTES`), strict trailing-byte rejection | Structured `cargo-fuzz` harnesses for all decoders & validators (M6) |
+| **Persistence & Recovery** | Crash-safe ACID `redb` atomic commits; cold-restart genesis check, full state-root recomputation & supply conservation verification | Simulated crash/kill recovery test suite (M3) |
+| **Consensus & Networking** | Single-node ML-DSA-87 signed block producer (explicitly non-BFT dev mode) | Mempool DoS caps & rate-limited RPC (M3); Tendermint BFT with ML-DSA-87 QCs & equivocation detection over `libp2p` QUIC/Gossipsub (M4); documented non-PQ transport caveats |
+| **Supply Chain** | Minimal pure-Rust core dependencies, pinned workspace versions, committed `Cargo.lock` & `rust-toolchain.toml` | `cargo audit` / `cargo deny` checks & reproducible Docker builds (M4/M6) |
+
+---
+
+## 3. Cryptographic Dependency Inventory & Limitations
+
+| Crate | Purpose | Audit / Maturity Note |
+| :--- | :--- | :--- |
+| `fips204` (`0.5.0`) | Primary FIPS 204 ML-DSA-87 implementation | Pure safe Rust, `no_std`, ACVP-tested; **not** FIPS 140-3 CMVP certified |
+| `ml-dsa` (`0.1.2`, dev-dep) | Independent differential cross-verification | RustCrypto pure-Rust FIPS 204; **not** independently audited |
+| `sha2` | FIPS 180-4 SHA-384 hashing | Widely deployed RustCrypto crate |
+| `hkdf` | RFC 5869 HKDF-SHA384 key derivation | Widely deployed RustCrypto crate |
+| `argon2` | RFC 9106 Argon2id keystore KDF | RustCrypto crate |
+| `aes-gcm` | NIST SP 800-38D AES-256-GCM keystore AEAD | RustCrypto crate (note: timing side-channel behavior depends on hardware AES-NI vs software fallback) |
+| `zeroize` | Compiler-barrier secret zeroing on drop | Standard Rust security crate (best-effort; cannot guarantee OS swap/register copies never occur) |
+
+---
+
+## 4. Non-Negotiable Engineering Rules
+
+1. **No Secret Logging or Transmission**: Private keys, mnemonics, and raw seeds MUST never appear in `tracing`/`println!`, error messages, `Debug` output, RPC payloads, or P2P frames.
+2. **No Mocked Security Checks**: Tests MUST execute real ML-DSA-87 verification, real SHA-384 hashing, real Argon2id+AES-256-GCM encryption, and real `redb` disk persistence. Never replace security-critical checks with stubs to make tests pass.
+3. **Real Measurements Only**: Every performance number published in `PROGRESS.md` or UI telemetry must come from actual execution on real hardware/nodes — never fabricated estimates.

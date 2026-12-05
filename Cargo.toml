@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/eleva-crypto",
+    "crates/eleva-core",
+    "crates/eleva-storage",
+    "crates/eleva-consensus",
+    "crates/eleva-node",
+    "crates/eleva-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+eleva-crypto = { path = "crates/eleva-crypto" }
+eleva-core = { path = "crates/eleva-core" }
+eleva-storage = { path = "crates/eleva-storage" }
+eleva-consensus = { path = "crates/eleva-consensus" }
+eleva-node = { path = "crates/eleva-node" }
+
+# Pinned Post-Quantum & Standard Cryptography
+fips204 = "=0.5.0"
+ml-dsa = "=0.1.2"
+sha2 = "=0.11.3"
+hkdf = "=0.13.0"
+argon2 = "=0.6.0"
+aes-gcm = "=0.11.1"
+zeroize = { version = "=1.9.2", features = ["derive"] }
+bech32 = "=0.12.0"
+bip39 = "=3.0.0"
+getrandom = "=0.4.2"
+
+# Pinned Storage, Serialization, Runtime & CLI
+redb = "=5.0.1"
+thiserror = "=2.0.21"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+hex = "=0.4.3"
+clap = { version = "=4.6.10", features = ["derive"] }
+tempfile = "=3.27.0"
+
+[profile.release]
+# Keep integer overflow checks enabled even in release builds (security > raw speed)
+overflow-checks = true
+lto = "thin"
+codegen-units = 1

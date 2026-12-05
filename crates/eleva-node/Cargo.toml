@@ -1,0 +1,28 @@
+[package]
+name = "eleva-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "eleva_node"
+path = "src/lib.rs"
+
+[[bin]]
+name = "elevad"
+path = "src/main.rs"
+
+[dependencies]
+eleva-crypto = { workspace = true }
+eleva-core = { workspace = true }
+eleva-storage = { workspace = true }
+eleva-consensus = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+clap = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local chain data & demo artifacts
+/data/
+/.eleva-demo/
+*.redb
+*.keystore.json
+
+# Node / Next.js / Tauri
+node_modules/
+.next/
+out/
+dist/
+apps/wallet/src-tauri/target/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,15 @@
+[package]
+name = "eleva-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+eleva-crypto = { workspace = true }
+eleva-core = { workspace = true }
+redb = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
