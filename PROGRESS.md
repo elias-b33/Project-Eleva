@@ -94,7 +94,7 @@ Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
 - **Keystores & CLI (`eleva-crypto`, `eleva-cli`)**: atomic `0600` keystore writes, Argon2id parameter ceiling, `Address::from_bech32m_for` network-checked parsing, cached ML-DSA signing key, password file/env/prompt options, opt-in `--show-mnemonic`, `--force` to overwrite.
 - **Desktop wallet**: vault format v2 (authenticated metadata, v1 migration), atomic `0600` vault writes, https-only remote RPC, preview-bound single-use signing with a fee ceiling, vault password required for export, idle auto-lock, clipboard copy of the recovery phrase removed.
 - **CI**: read-only default token, SHA-pinned actions, `persist-credentials: false`, bounded `cargo-fuzz` smoke job; explorer CSP.
-- **Tests**: workspace **124/124** passing (was 86), Tauri wallet **17/17** (was 8).
+- **Tests**: workspace **126/126** passing (was 86), Tauri wallet **17/17** (was 8).
 - **Corrections to earlier entries**: the vesting, hybrid-vault, staking and slashing work recorded under "Paths 1–4" is library code with tests and a CLI demo; it is not wired into transaction types or block execution, so it is not live on chain. The `bft.wal` records carry an unkeyed SHA-384 checksum (integrity against torn writes), not authentication. SLH-DSA transactions are not yet accepted because the signature exceeds `MAX_TX_BYTES`.
 
 ### 2026-12-05 — Paths 1–4 Major Upgrades Completed & Pushed (94/94 Rust Tests Passing)

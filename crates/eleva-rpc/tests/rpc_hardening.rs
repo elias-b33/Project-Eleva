@@ -480,6 +480,39 @@ async fn cors_allows_reads_from_any_origin_but_writes_only_from_configured_origi
     assert_eq!(st, StatusCode::OK, "{body}");
 }
 
+#[tokio::test]
+async fn loopback_origins_may_write_by_default_but_lookalikes_may_not() {
+    let fx = fixture(Network::Devnet, 0, |_| {});
+    let app = build_router(fx.service.clone());
+
+    // A local explorer (`npm run dev` on :3000) can use the faucet without configuration.
+    for origin in ["http://127.0.0.1:3000", "http://localhost:3000"] {
+        let (st, _, body) = Call::post(
+            "/api/v1/faucet",
+            json!({ "address": fresh_address(Network::Devnet) }),
+        )
+        .header("origin", origin)
+        .send(&app)
+        .await;
+        assert_eq!(st, StatusCode::OK, "{origin}: {body}");
+    }
+
+    // Hostnames that merely start with a loopback name are ordinary remote origins.
+    for origin in [
+        "http://localhost.evil.example:3000",
+        "http://127.0.0.1.evil.example",
+    ] {
+        let (st, _, _) = Call::post(
+            "/api/v1/faucet",
+            json!({ "address": fresh_address(Network::Devnet) }),
+        )
+        .header("origin", origin)
+        .send(&app)
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{origin}");
+    }
+}
+
 async fn seal_via_rest_and_jsonrpc(app: &axum::Router) -> (StatusCode, Option<i32>) {
     let (st, _, _) = Call {
         method: Method::POST,

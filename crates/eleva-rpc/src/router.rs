@@ -85,21 +85,26 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum CorsOrigins {
     /// Any origin (the pre-audit behaviour; only sensible for a public faucet front-end).
     Any,
-    /// Exact origins such as `https://explorer.example.org`. Empty means no browser origin.
+    /// Exact origins such as `https://explorer.example.org`, plus loopback origins
+    /// (`localhost`, `127.0.0.0/8`, `[::1]`, any port), which are always allowed so a local
+    /// explorer works without configuration. Empty means no other browser origin.
     List(Vec<String>),
 }
 
 impl CorsOrigins {
     fn allows(&self, origin: &HeaderValue) -> bool {
+        let Ok(origin) = origin.to_str() else {
+            return matches!(self, Self::Any);
+        };
+        let origin = origin.trim_end_matches('/');
         match self {
             Self::Any => true,
-            Self::List(list) => origin
-                .to_str()
-                .map(|o| {
-                    let o = o.trim_end_matches('/');
-                    list.iter().any(|allowed| allowed.eq_ignore_ascii_case(o))
-                })
-                .unwrap_or(false),
+            Self::List(list) => {
+                is_loopback_origin(origin)
+                    || list
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(origin))
+            }
         }
     }
 
@@ -122,6 +127,33 @@ impl CorsOrigins {
         }
         Ok(Self::List(out))
     }
+}
+
+/// True for `http(s)://localhost`, `http(s)://127.x.y.z` or `http(s)://[::1]`, with an optional
+/// port and nothing else. Only a page served from the user's own machine sends such an Origin:
+/// a DNS-rebinding page still sends its own hostname, so this does not reopen that hole.
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let (host, after_host) = if let Some(v6) = rest.strip_prefix('[') {
+        let Some(split) = v6.split_once(']') else {
+            return false;
+        };
+        split
+    } else {
+        rest.find(':').map_or((rest, ""), |i| rest.split_at(i))
+    };
+    let port_ok = after_host.is_empty()
+        || after_host.strip_prefix(':').is_some_and(|port| {
+            !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+        });
+    port_ok
+        && (host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 /// An IP network in CIDR notation (a bare address is a /32 or /128).
@@ -967,6 +999,36 @@ mod tests {
             h.append("x-forwarded-for", HeaderValue::from_str(v).unwrap());
         }
         h
+    }
+
+    #[test]
+    fn loopback_origins_are_recognised_strictly() {
+        for ok in [
+            "http://localhost",
+            "http://localhost:3000",
+            "https://LOCALHOST:8443",
+            "http://127.0.0.1:3000",
+            "http://127.9.9.9",
+            "http://[::1]:3000",
+        ] {
+            assert!(is_loopback_origin(ok), "{ok}");
+        }
+        for bad in [
+            "http://localhost.evil.example",
+            "http://localhost.evil.example:3000",
+            "http://127.0.0.1.evil.example",
+            "http://evil.example",
+            "http://localhost:3000/path",
+            "http://localhost:",
+            "http://localhost:99999999",
+            "http://[::ffff:8.8.8.8]",
+            "http://[::1",
+            "file://localhost",
+            "null",
+            "http://0.0.0.0:3000",
+        ] {
+            assert!(!is_loopback_origin(bad), "{bad}");
+        }
     }
 
     #[test]

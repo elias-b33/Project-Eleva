@@ -81,7 +81,7 @@ NEXT_PUBLIC_ELEVA_RPC_URL=http://127.0.0.1:8545
 ### Hosted deployment notes
 
 - `vercel.json` sends a Content-Security-Policy. `connect-src` allows `'self'`, any `https:`/`wss:` endpoint, and plain `http://`/`ws://` only on `localhost` and `127.0.0.1`. A custom RPC URL therefore has to be `https://` unless the node runs on the visitor's own machine (browsers block plain-http calls from an https page anyway). `script-src` keeps `'unsafe-inline'` because Next.js inlines its bootstrap scripts and this app does not use a nonce middleware.
-- Reads (`GET`) from the RPC work from any origin. Writes such as the faucet `POST` are only accepted from origins listed in the node's `ELEVA_RPC_CORS_ORIGINS` (comma-separated, e.g. `https://explorer.example.org`). Without it the faucet button fails with HTTP 403.
+- Reads (`GET`) from the RPC work from any origin. Writes such as the faucet `POST` are only accepted from loopback origins (so `npm run dev` on `localhost:3000` works) or from origins listed in the node's `ELEVA_RPC_CORS_ORIGINS` (comma-separated, e.g. `https://explorer.example.org`). On a hosted explorer without that setting the faucet button fails with HTTP 403.
 
 ---
 

@@ -65,7 +65,7 @@ Project Eleva has **not** had an external audit. An internal security review in 
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `ELEVA_RPC_CORS_ORIGINS` | none | Comma-separated `http(s)://` origins allowed to send write requests (`POST`) from a browser, e.g. your explorer's URL; `*` allows any origin. Reads are open to every origin. |
+| `ELEVA_RPC_CORS_ORIGINS` | loopback only | Comma-separated `http(s)://` origins allowed to send write requests (`POST`) from a browser, e.g. your explorer's URL; `*` allows any origin. Loopback origins (`localhost`, `127.0.0.0/8`, `[::1]`) are always allowed so a local explorer works out of the box. Reads are open to every origin. |
 | `ELEVA_RPC_TRUSTED_PROXIES` | none | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` header is trusted. Set it behind Caddy/nginx, otherwise every user shares the proxy's budget. |
 | `ELEVA_RPC_DEV_ENDPOINTS` | on only for single-node devnet | `true`/`false` to force `/api/v1/dev/seal` and `eleva_sealBlock` on or off. |
 | `ELEVA_RPC_MAX_REQUESTS_PER_MIN` | `1200` | Per-client request budget across all routes. |
@@ -160,7 +160,7 @@ cd apps/wallet && npm ci && npm run tauri dev
 ### 5. Run the Full Verification & Benchmark Suites
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                                      # 124 tests at the time of writing (incl. SLH-DSA, vault/vesting/staking library code, BFT WAL, RPC hardening, proptest & 6,400+ fuzz mutations)
+cargo test --workspace                                      # 126 tests at the time of writing (incl. SLH-DSA, vault/vesting/staking library code, BFT WAL, RPC hardening, proptest & 6,400+ fuzz mutations)
 cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 17 Tauri wallet vault/signing tests
 cargo run --release --bin eleva-bench                       # Live 8-metric hardware benchmark suite
 ```
