@@ -16,6 +16,9 @@ import type {
 } from "./types";
 
 const POLL_INTERVAL_MS = 5000;
+/** Lock the vault (wiping keys from Rust memory) after this long without user input. */
+const IDLE_AUTO_LOCK_MS = 10 * 60 * 1000;
+const ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel", "touchstart"] as const;
 
 export const App: React.FC = () => {
   const tauriAvailable = isTauriRuntime();
@@ -122,7 +125,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleLock = async () => {
+  const handleLock = useCallback(async () => {
     try {
       const locked = await walletApi.lockWallet();
       setStatus(locked);
@@ -132,7 +135,28 @@ export const App: React.FC = () => {
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, []);
+
+  // Idle auto-lock: any pointer/keyboard activity restarts the timer while unlocked.
+  useEffect(() => {
+    if (!tauriAvailable || !status?.unlocked) {
+      return;
+    }
+    let timer = window.setTimeout(() => void handleLock(), IDLE_AUTO_LOCK_MS);
+    const onActivity = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void handleLock(), IDLE_AUTO_LOCK_MS);
+    };
+    for (const evt of ACTIVITY_EVENTS) {
+      window.addEventListener(evt, onActivity, { passive: true });
+    }
+    return () => {
+      window.clearTimeout(timer);
+      for (const evt of ACTIVITY_EVENTS) {
+        window.removeEventListener(evt, onActivity);
+      }
+    };
+  }, [tauriAvailable, status?.unlocked, handleLock]);
 
   if (initializing) {
     return (

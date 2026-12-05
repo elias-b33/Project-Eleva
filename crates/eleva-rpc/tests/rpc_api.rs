@@ -57,13 +57,14 @@ fn setup_fixture(auto_seal: bool, cooldown_secs: u64, max_writes: u32) -> TestFi
         }],
     };
 
-    let engine =
-        SingleNodeEngine::initialize_or_load(store, &genesis, validator_kp.clone()).expect("engine");
+    let engine = SingleNodeEngine::initialize_or_load(store, &genesis, validator_kp.clone())
+        .expect("engine");
 
     let rpc_cfg = RpcConfig {
-        network: Network::Devnet,
         auto_seal_on_submit: auto_seal,
         max_write_requests_per_min: max_writes,
+        max_faucet_requests_per_min: max_writes,
+        ..RpcConfig::new(Network::Devnet)
     };
     let faucet_cfg = FaucetConfig {
         keypair: faucet_kp.clone(),
@@ -112,8 +113,7 @@ async fn health_and_status_report_exact_genesis_with_zero_fabricated_metrics() {
     let fx = setup_fixture(false, 60, 120);
     let app = build_router(fx.service.clone());
 
-    let (st, health): (StatusCode, HealthDto) =
-        send_json(&app, Method::GET, "/health", None).await;
+    let (st, health): (StatusCode, HealthDto) = send_json(&app, Method::GET, "/health", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(health.status, "ok");
     assert_eq!(health.network, Network::Devnet);
@@ -218,10 +218,12 @@ async fn faucet_funds_wallet_confirms_balance_and_enforces_cooldown_429() {
         &app,
         Method::POST,
         "/api/v1/faucet",
-        Some(serde_json::to_value(FaucetRequest {
-            address: alice_bech32m.clone(),
-        })
-        .unwrap()),
+        Some(
+            serde_json::to_value(FaucetRequest {
+                address: alice_bech32m.clone(),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -313,7 +315,12 @@ async fn submit_valid_tx_reject_forged_400_and_oversized_413() {
         &app,
         Method::POST,
         "/api/v1/tx/submit",
-        Some(serde_json::to_value(SubmitTxRequest { raw_tx_hex: raw_hex }).unwrap()),
+        Some(
+            serde_json::to_value(SubmitTxRequest {
+                raw_tx_hex: raw_hex,
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -679,7 +686,9 @@ async fn real_bound_tcp_server_serves_http_and_websocket_chain_events() {
     let service = fx.service.clone();
     let _faucet_pk = fx.faucet_kp.public_key();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind 127.0.0.1:0");
     let addr = listener.local_addr().expect("local addr");
 
     let server_handle = tokio::spawn({
@@ -695,9 +704,7 @@ async fn real_bound_tcp_server_serves_http_and_websocket_chain_events() {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let req = format!(
-            "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-        );
+        let req = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         stream.read_to_string(&mut resp).unwrap();
@@ -758,7 +765,9 @@ async fn real_bound_tcp_server_serves_http_and_websocket_chain_events() {
     let wallet_bech32m = Address::from_public_key(wallet_kp.public_key())
         .to_bech32m(Network::Devnet)
         .unwrap();
-    let drip = service.request_faucet(&wallet_bech32m).expect("faucet drip");
+    let drip = service
+        .request_faucet(&wallet_bech32m)
+        .expect("faucet drip");
     assert_eq!(drip.block_height, Some(1));
 
     let (raw_ev1, raw_ev2) = ws_task.await.unwrap();
@@ -820,22 +829,49 @@ async fn write_rate_limiter_enforces_429_cap() {
     let fx = setup_fixture(false, 0, 2);
     let app = build_router(fx.service.clone());
 
-    let w1 = Address::from_public_key(KeyPair::generate(SignatureAlgorithm::MlDsa87).unwrap().public_key())
-        .to_bech32m(Network::Devnet)
-        .unwrap();
-    let w2 = Address::from_public_key(KeyPair::generate(SignatureAlgorithm::MlDsa87).unwrap().public_key())
-        .to_bech32m(Network::Devnet)
-        .unwrap();
-    let w3 = Address::from_public_key(KeyPair::generate(SignatureAlgorithm::MlDsa87).unwrap().public_key())
-        .to_bech32m(Network::Devnet)
-        .unwrap();
+    let w1 = Address::from_public_key(
+        KeyPair::generate(SignatureAlgorithm::MlDsa87)
+            .unwrap()
+            .public_key(),
+    )
+    .to_bech32m(Network::Devnet)
+    .unwrap();
+    let w2 = Address::from_public_key(
+        KeyPair::generate(SignatureAlgorithm::MlDsa87)
+            .unwrap()
+            .public_key(),
+    )
+    .to_bech32m(Network::Devnet)
+    .unwrap();
+    let w3 = Address::from_public_key(
+        KeyPair::generate(SignatureAlgorithm::MlDsa87)
+            .unwrap()
+            .public_key(),
+    )
+    .to_bech32m(Network::Devnet)
+    .unwrap();
 
-    let (s1, _): (StatusCode, FaucetResponse) =
-        send_json(&app, Method::POST, "/api/v1/faucet", Some(json!({ "address": w1 }))).await;
-    let (s2, _): (StatusCode, FaucetResponse) =
-        send_json(&app, Method::POST, "/api/v1/faucet", Some(json!({ "address": w2 }))).await;
-    let (s3, err): (StatusCode, ErrorEnvelope) =
-        send_json(&app, Method::POST, "/api/v1/faucet", Some(json!({ "address": w3 }))).await;
+    let (s1, _): (StatusCode, FaucetResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/faucet",
+        Some(json!({ "address": w1 })),
+    )
+    .await;
+    let (s2, _): (StatusCode, FaucetResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/faucet",
+        Some(json!({ "address": w2 })),
+    )
+    .await;
+    let (s3, err): (StatusCode, ErrorEnvelope) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/faucet",
+        Some(json!({ "address": w3 })),
+    )
+    .await;
 
     assert_eq!(s1, StatusCode::OK);
     assert_eq!(s2, StatusCode::OK);
@@ -850,12 +886,16 @@ async fn block_pagination_not_found_and_active_peers_handle() {
 
     // Drip to two distinct addresses to create blocks #1 and #2
     let w1 = Address::from_public_key(
-        KeyPair::generate(SignatureAlgorithm::MlDsa87).unwrap().public_key(),
+        KeyPair::generate(SignatureAlgorithm::MlDsa87)
+            .unwrap()
+            .public_key(),
     )
     .to_bech32m(Network::Devnet)
     .unwrap();
     let w2 = Address::from_public_key(
-        KeyPair::generate(SignatureAlgorithm::MlDsa87).unwrap().public_key(),
+        KeyPair::generate(SignatureAlgorithm::MlDsa87)
+            .unwrap()
+            .public_key(),
     )
     .to_bech32m(Network::Devnet)
     .unwrap();

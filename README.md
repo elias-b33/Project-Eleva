@@ -32,15 +32,44 @@ Legacy Layer 1 blockchains (Bitcoin, Ethereum, Solana) depend on elliptic-curve 
 **Project Eleva** starts clean at Genesis with finalized NIST post-quantum standards:
 
 - **Primary Signatures**: **ML-DSA-87 (NIST FIPS 204, Security Category 5)** via pure-Rust `fips204 0.5.0`, cross-verified byte-for-byte against RustCrypto `ml-dsa 0.1.2` with FIPS 204 domain-separated contexts (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`, `ELEVA-VOTE-v1:`).
-- **Native Hybrid Quantum Vaults (`ML-DSA-87 + SLH-DSA`)**: Dual-assumption on-chain vaults requiring **both** a lattice signature (`ML-DSA-87`) AND a hash-based signature (`SLH-DSA-SHA2-256s`) plus optional block-height timelocks — verified in **`0.90 ms`** (`37,240 B` dual-signed wire payload). Even if lattice cryptography were ever broken, vault funds remain protected by hash-based signatures.
-- **Anti-Rugpull Protocol-Enforced Vesting**: Consensus-enforced cliff + pure-integer linear vesting schedules (`VestingSchedule`) committed into `state_root` — unvested founder/treasury coins are mathematically unspendable before schedule height.
-- **Proof-of-Stake Staking, Slashing & Crash-Safe BFT WAL**: On-chain validator staking, delegation, unbonding periods, automatic 20% equivocation slashing & jailing bridged directly from Tendermint `EquivocationEvidence` (slashing burned to `total_burned` with exact supply conservation), plus fsynced SHA-384-authenticated `bft.wal` preventing post-crash double-signing.
+- **Hybrid Quantum Vaults (`ML-DSA-87 + SLH-DSA`) — library code and CLI demo, not live on chain**: `eleva-core` implements dual-assumption vaults that need **both** a lattice signature (`ML-DSA-87`) and a hash-based signature (`SLH-DSA-SHA2-256s`), plus optional block-height timelocks (measured `0.90 ms` dual verify, `37,240 B` dual-signed payload), shown by `eleva-cli demo-vault`. There is no vault transaction type yet, so nodes neither accept nor execute vault operations.
+- **Vesting Schedules — library code and CLI demo, not live on chain**: cliff + pure-integer linear `VestingSchedule` logic in `eleva-core`, shown by `eleva-cli demo-vault`. Block execution does not create or enforce vesting locks today.
+- **Staking & Slashing — library code and tests, not live on chain**: validator staking, delegation, unbonding and 20% equivocation slashing with jailing exist in `eleva-core` / `eleva-consensus` with tests, but no transaction type or node code path drives them; the BFT testnet runs a fixed genesis validator set.
+- **Crash-Safe BFT WAL (live)**: `elevad testnet` writes an fsynced `bft.wal` so a restarted validator does not double-sign. Each record carries an unkeyed SHA-384 checksum: it detects torn or corrupted writes, but it is not authentication against someone who can write the file.
 - **1-Click Public Testnet Deployment Pack**: Ready-to-deploy [deploy/](deploy/PUBLIC_TESTNET_GUIDE.md) stack with Caddy automatic HTTPS/WSS edge proxy, hardened 4-node Docker Compose testnet, and free Vercel deployment config (`apps/explorer/vercel.json`).
-- **Hashing & State Commitments**: **SHA-384 (NIST FIPS 180-4)** domain-separated tagged hashing & binary Merkle trees (192-bit Grover post-quantum preimage resistance).
+- **Hashing & State Commitments**: **SHA-384 (NIST FIPS 180-4)** domain-separated tagged hashing & binary Merkle trees. Block, transaction and state hashes keep the full 384-bit digest (about 192-bit preimage resistance against Grover); addresses use SHA-384 truncated to 256 bits (about 128-bit preimage resistance against Grover and 128-bit classical collision resistance).
 - **Monetary Integrity**: Hard cap of **`100,000,000.00000000 ELV`** (`10^16` atomic units, 8 decimals), strict checked `u64`/`u128` arithmetic with `overflow-checks = true` in release builds, zero floating-point math, zero mint opcodes, and global supply conservation asserted on every block & cold boot.
 - **Consensus & Networking**: **Tendermint BFT** (arXiv:1807.04938) with >2/3 **ML-DSA-87 Quorum Certificates**, verifiable `EquivocationEvidence`, and `libp2p 0.57.1` dual TCP+Noise & QUIC (`0.14.0`) Gossipsub + block sync (with honest disclosure of upstream non-PQ transport dependencies).
 - **Crash-Safe Storage**: Pure-Rust ACID MVCC **`redb 5.0.1`** behind an abstract `LedgerStore` trait with cold-restart genesis, signature, state-root, and supply audits.
 - **Desktop Wallet & Explorer**: **Tauri v2** desktop wallet (private keys isolated strictly inside Rust `Zeroizing` memory + Argon2id 64 MiB + AES-256-GCM vault) and **Next.js 16** dark block explorer backed 100% by live REST & WebSocket node telemetry.
+
+---
+
+## Security Status
+
+Project Eleva has **not** had an external audit. An internal security review in December 2026 led to the fixes summarised below. The full list of controls and open items is in [SECURITY.md](SECURITY.md).
+
+**Live on chain today**: ML-DSA-87 transfers (the only transaction type), the single-node devnet and the 4-validator Tendermint BFT testnet with a fixed genesis validator set, `redb` persistence, the mempool, the REST/JSON-RPC/WebSocket API with the devnet/testnet faucet, and the fsynced `bft.wal`.
+
+**Library code and CLI demos only**: hybrid ML-DSA-87 + SLH-DSA vaults, vesting schedules, staking/delegation/unbonding, and equivocation slashing/jailing. They are implemented and tested in `eleva-core` / `eleva-consensus` and shown by `eleva-cli demo-vault`, but no transaction type or block-execution path uses them.
+
+**SLH-DSA**: addresses and signatures are implemented (`slh-dsa` feature, on by default). SLH-DSA-signed transactions are not accepted yet, because a 29,792 B signature exceeds the 16 KiB `MAX_TX_BYTES` limit; a per-algorithm size limit is being added.
+
+**Hardening from the review**
+- **RPC**: per-client budgets (per IP, IPv6 per /64) for requests, transaction submission and the faucet, charged after cheap validation; faucet cooldown per address and per client plus a global daily cap; capped and paginated heavy reads, cached status, request timeouts, worker and WebSocket connection caps; browser writes only from configured CORS origins; dev block-sealing endpoints off except on a single-node devnet.
+- **Keystores & CLI**: keystores are written atomically with mode `0600`; Argon2id parameters read from files are capped; recipients are checked against the node's network; `eleva-cli` reads passwords from `--password-file`, `--password-env` or a hidden prompt (literal `--password` still works but warns); `wallet-new` prints the recovery phrase only with `--show-mnemonic` and refuses to overwrite without `--force`.
+- **Desktop wallet**: vault format v2 authenticates the network, RPC URL and account list; remote RPC must be `https://`; signing is bound to a single-use backend preview with a fee ceiling; key export needs the vault password; 10-minute idle auto-lock; no clipboard copy of the recovery phrase.
+- **CI & explorer**: read-only default workflow token, actions pinned to commit SHAs, a bounded `cargo-fuzz` smoke job, and a Content-Security-Policy for the hosted explorer.
+
+**RPC settings for node operators** (read from the environment when `elevad` starts its RPC server):
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `ELEVA_RPC_CORS_ORIGINS` | loopback only | Comma-separated `http(s)://` origins allowed to send write requests (`POST`) from a browser, e.g. your explorer's URL; `*` allows any origin. Loopback origins (`localhost`, `127.0.0.0/8`, `[::1]`) are always allowed so a local explorer works out of the box. Reads are open to every origin. |
+| `ELEVA_RPC_TRUSTED_PROXIES` | none | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` header is trusted. Set it behind Caddy/nginx, otherwise every user shares the proxy's budget. |
+| `ELEVA_RPC_DEV_ENDPOINTS` | on only for single-node devnet | `true`/`false` to force `/api/v1/dev/seal` and `eleva_sealBlock` on or off. |
+| `ELEVA_RPC_MAX_REQUESTS_PER_MIN` | `1200` | Per-client request budget across all routes. |
+| `ELEVA_RPC_MAX_WS_CONNECTIONS` | `256` | Global WebSocket connection cap (8 per client). |
 
 ---
 
@@ -102,7 +131,7 @@ Full methodology & breakdown: [PROGRESS.md](PROGRESS.md).
 ## Try It Locally in 60 Seconds
 
 ### 1. Run the Post-Quantum & Hybrid Vault Demonstrations
-Generates 2 independent ML-DSA-87 wallets, transfers `ELV`, verifies signatures, rejects 5 forged/replay attacks, restarts the node cold from `redb`, and proves exact persistence — plus demonstrates anti-rugpull vesting locks & dual-signed `ML-DSA-87 + SLH-DSA` Hybrid Quantum Vaults:
+Generates 2 independent ML-DSA-87 wallets, transfers `ELV`, verifies signatures, rejects 5 forged/replay attacks, restarts the node cold from `redb`, and proves exact persistence. `demo-vault` additionally exercises the vesting and dual-signed `ML-DSA-87 + SLH-DSA` Hybrid Vault **library code** (these features are not live on chain):
 ```bash
 cargo run --release --bin eleva-cli -- demo-m2
 cargo run --release --bin eleva-cli -- demo-vault
@@ -117,7 +146,7 @@ cargo run --release --bin elevad -- devnet
 cd apps/explorer && npm ci && npm run dev
 ```
 
-### 3. Run the Reproducible 4-Node Tendermint BFT Testnet (Docker Compose)
+### 3. Run the 4-Node Tendermint BFT Testnet (Docker Compose)
 ```bash
 docker compose -f docker/docker-compose.yml up --build
 # Exposes live RPCs on http://127.0.0.1:8545 through :8548
@@ -131,8 +160,8 @@ cd apps/wallet && npm ci && npm run tauri dev
 ### 5. Run the Full Verification & Benchmark Suites
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                                      # 86 zero-mock tests (incl. SLH-DSA, Hybrid Vaults, Vesting, PoS Slashing, BFT WAL, proptest & 6,400+ fuzz mutations)
-cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 8 Tauri Rust vault isolation tests (94 total Rust tests)
+cargo test --workspace                                      # 126 tests at the time of writing (incl. SLH-DSA, vault/vesting/staking library code, BFT WAL, RPC hardening, proptest & 6,400+ fuzz mutations)
+cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 17 Tauri wallet vault/signing tests
 cargo run --release --bin eleva-bench                       # Live 8-metric hardware benchmark suite
 ```
 

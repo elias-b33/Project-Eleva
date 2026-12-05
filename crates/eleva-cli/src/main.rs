@@ -8,9 +8,12 @@ use eleva_crypto::{
     Address, EncryptedKeystore, HdWallet, KdfParams, KeyPair, Network, SignatureAlgorithm,
 };
 use eleva_node::{ElevaNode, NodeConfig, current_unix_ms};
+use secrets::PasswordSource;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
+
+mod secrets;
 
 #[derive(Parser)]
 #[command(
@@ -40,15 +43,33 @@ impl From<CliNetwork> for Network {
 #[derive(Subcommand)]
 enum Command {
     /// Generate a new post-quantum ML-DSA-87 HD wallet and save an Argon2id+AES-256-GCM keystore.
+    ///
+    /// The keystore password is read from --password-file, --password-env or an interactive
+    /// prompt (--password still works but exposes the password in the process list). The
+    /// 24-word recovery phrase is only printed with --show-mnemonic.
     WalletNew {
         #[arg(long)]
         out: PathBuf,
         #[arg(long)]
         label: String,
+        /// Read the keystore password from this file (first line; keep it chmod 600).
         #[arg(long)]
-        password: String,
+        password_file: Option<PathBuf>,
+        /// Read the keystore password from this environment variable.
+        #[arg(long)]
+        password_env: Option<String>,
+        /// INSECURE: password as a literal argument (visible to other local users).
+        #[arg(long)]
+        password: Option<String>,
         #[arg(long, value_enum, default_value_t = CliNetwork::Devnet)]
         network: CliNetwork,
+        /// Print the 24-word recovery phrase once on stdout. Without it the phrase is never
+        /// shown and the encrypted keystore is the only copy of the key.
+        #[arg(long)]
+        show_mnemonic: bool,
+        /// Overwrite an existing file at --out.
+        #[arg(long)]
+        force: bool,
     },
     /// Display public metadata for an encrypted Eleva keystore (never decrypts or prints secrets).
     WalletInfo {
@@ -61,12 +82,26 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long)]
         validator_keystore: PathBuf,
+        /// Read the validator keystore password from this file.
         #[arg(long)]
-        validator_password: String,
+        validator_password_file: Option<PathBuf>,
+        /// Read the validator keystore password from this environment variable.
+        #[arg(long)]
+        validator_password_env: Option<String>,
+        /// INSECURE: validator password as a literal argument.
+        #[arg(long)]
+        validator_password: Option<String>,
         #[arg(long)]
         sender_keystore: PathBuf,
+        /// Read the sender keystore password from this file.
         #[arg(long)]
-        sender_password: String,
+        sender_password_file: Option<PathBuf>,
+        /// Read the sender keystore password from this environment variable.
+        #[arg(long)]
+        sender_password_env: Option<String>,
+        /// INSECURE: sender password as a literal argument.
+        #[arg(long)]
+        sender_password: Option<String>,
         #[arg(long)]
         to: String,
         #[arg(long)]
@@ -104,9 +139,27 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::WalletNew {
             out,
             label,
+            password_file,
+            password_env,
             password,
             network,
+            show_mnemonic,
+            force,
         } => {
+            if out.exists() && !force {
+                return Err(format!(
+                    "'{}' already exists; refusing to overwrite a keystore (use --force)",
+                    out.display()
+                )
+                .into());
+            }
+            let password = PasswordSource {
+                flag: "--password",
+                literal: password,
+                file: password_file,
+                env: password_env,
+            }
+            .resolve("New keystore password: ", true)?;
             let net: Network = network.into();
             let (hd, mnemonic) = HdWallet::generate("")?;
             let kp = hd.derive_account(0, SignatureAlgorithm::MlDsa87)?;
@@ -119,8 +172,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("  keystore  : {}", out.display());
             println!("  kdf       : {} (m={} KiB, t={}, p={})", ks.kdf, ks.kdf_params.m_cost_kib, ks.kdf_params.t_cost, ks.kdf_params.p_cost);
             println!("  cipher    : {}", ks.cipher);
-            println!("  IMPORTANT : Write down your 24-word recovery phrase offline (not saved to keystore):");
-            println!("              {}", mnemonic.as_str());
+            if show_mnemonic {
+                eprintln!(
+                    "WARNING: the recovery phrase below controls this wallet. Anyone who sees it \
+                     (screen, terminal scrollback, logs, screen sharing) can take the funds. \
+                     Write it down offline, then clear your terminal."
+                );
+                println!("  recovery  : {}", mnemonic.as_str());
+            } else {
+                println!(
+                    "  recovery  : not displayed (re-create with --show-mnemonic to print it once); \
+                     the encrypted keystore file is the only copy of this key"
+                );
+            }
             Ok(())
         }
         Command::WalletInfo { keystore } => {
@@ -138,14 +202,32 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Transfer {
             data_dir,
             validator_keystore,
+            validator_password_file,
+            validator_password_env,
             validator_password,
             sender_keystore,
+            sender_password_file,
+            sender_password_env,
             sender_password,
             to,
             amount,
             fee,
             memo,
         } => {
+            let validator_password = PasswordSource {
+                flag: "--validator-password",
+                literal: validator_password,
+                file: validator_password_file,
+                env: validator_password_env,
+            }
+            .resolve("Validator keystore password: ", false)?;
+            let sender_password = PasswordSource {
+                flag: "--sender-password",
+                literal: sender_password,
+                file: sender_password_file,
+                env: sender_password_env,
+            }
+            .resolve("Sender keystore password: ", false)?;
             let val_ks = EncryptedKeystore::load_from_file(&validator_keystore)?;
             let val_kp = val_ks.decrypt_keypair(&validator_password)?;
             let sender_ks = EncryptedKeystore::load_from_file(&sender_keystore)?;
@@ -153,15 +235,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let node = ElevaNode::restart(&data_dir, val_kp)?;
             let sender_addr = Address::from_public_key(sender_kp.public_key());
-            let (dest_net, recipient_addr) = Address::from_bech32m(&to)?;
-            if dest_net != node.network() {
-                return Err(format!(
-                    "recipient network {:?} does not match node network {:?}",
-                    dest_net,
-                    node.network()
-                )
-                .into());
-            }
+            let recipient_addr = Address::from_bech32m_for(&to, node.network())?;
 
             let amount_atomic = parse_elv(&amount)?;
             let fee_atomic = parse_elv(&fee)?;

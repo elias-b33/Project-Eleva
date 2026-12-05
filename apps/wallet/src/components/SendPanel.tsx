@@ -105,14 +105,8 @@ export const SendPanel: React.FC<SendPanelProps> = ({
     setSigning(true);
     setSignError(null);
     try {
-      const res = await walletApi.signAndSendTransfer({
-        accountIndex: preview.account_index,
-        recipientBech32m: preview.recipient,
-        amountElv: stripElvSuffix(preview.amount_elv),
-        feeElv: stripElvSuffix(preview.fee_elv),
-        nonce: preview.nonce,
-        memo: preview.memo,
-      });
+      // The backend signs exactly what it previewed under this id; nothing else is sent.
+      const res = await walletApi.signAndSendTransfer(preview.preview_id);
       setReceipt(res);
       setPreview(null);
       setRecipient("");
@@ -120,7 +114,10 @@ export const SendPanel: React.FC<SendPanelProps> = ({
       setMemo("");
       await onTransferComplete();
     } catch (err) {
-      setSignError(err instanceof Error ? err.message : String(err));
+      // A preview is single use: any failure needs a fresh review before retrying.
+      const msg = err instanceof Error ? err.message : String(err);
+      setPreview(null);
+      setFormError(`${msg} Review the transaction again to retry.`);
     } finally {
       setSigning(false);
     }

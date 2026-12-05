@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha384;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -26,6 +27,13 @@ pub const DEFAULT_ARGON2_P_COST: u32 = 1;
 pub const MIN_ARGON2_M_COST_KIB: u32 = 8_192;
 pub const MIN_ARGON2_T_COST: u32 = 1;
 pub const MIN_ARGON2_P_COST: u32 = 1;
+
+/// Maximum accepted Argon2id parameters. A keystore file is untrusted input: without a ceiling a
+/// crafted file could make decryption allocate gigabytes or run for hours before the password
+/// is even checked. 256 MiB / 16 passes / 16 lanes is well above the defaults (64 MiB / 3 / 1).
+pub const MAX_ARGON2_M_COST_KIB: u32 = 262_144;
+pub const MAX_ARGON2_T_COST: u32 = 16;
+pub const MAX_ARGON2_P_COST: u32 = 16;
 
 /// Zeroizing wrapper for a 24-word BIP-39 mnemonic phrase.
 /// Never prints the phrase in `Debug`.
@@ -125,6 +133,8 @@ impl KdfParams {
         }
     }
 
+    /// Checks the parameters against the security floor and the resource ceiling, returning
+    /// Argon2 parameters. Must be called before any key derivation from untrusted input.
     pub fn validate(&self) -> Result<Params, CryptoError> {
         if self.m_cost_kib < MIN_ARGON2_M_COST_KIB
             || self.t_cost < MIN_ARGON2_T_COST
@@ -133,6 +143,14 @@ impl KdfParams {
             return Err(CryptoError::InvalidKeystore(
                 "Argon2id parameters below minimum security floor".into(),
             ));
+        }
+        if self.m_cost_kib > MAX_ARGON2_M_COST_KIB
+            || self.t_cost > MAX_ARGON2_T_COST
+            || self.p_cost > MAX_ARGON2_P_COST
+        {
+            return Err(CryptoError::InvalidKeystore(format!(
+                "Argon2id parameters above maximum (m <= {MAX_ARGON2_M_COST_KIB} KiB, t <= {MAX_ARGON2_T_COST}, p <= {MAX_ARGON2_P_COST})"
+            )));
         }
         Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
             .map_err(|_| CryptoError::InvalidKeystore("invalid Argon2id params".into()))
@@ -295,16 +313,13 @@ impl EncryptedKeystore {
     }
 
     /// Saves the encrypted keystore JSON to disk (creates parent directories if needed).
+    ///
+    /// The file is written with [`write_private_file_atomic`]: owner-only permissions (0600 on
+    /// Unix), temp file + fsync + rename, so a crash never leaves a truncated keystore behind.
     pub fn save_to_file(&self, path: &Path) -> Result<(), CryptoError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| CryptoError::IoError(e.to_string()))?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| CryptoError::InvalidKeystore(e.to_string()))?;
-        fs::write(path, json).map_err(|e| CryptoError::IoError(e.to_string()))?;
-        Ok(())
+        write_private_file_atomic(path, json.as_bytes())
     }
 
     /// Loads an encrypted keystore JSON file from disk.
@@ -312,6 +327,58 @@ impl EncryptedKeystore {
         let raw = fs::read_to_string(path).map_err(|e| CryptoError::IoError(e.to_string()))?;
         serde_json::from_str(&raw).map_err(|e| CryptoError::InvalidKeystore(e.to_string()))
     }
+}
+
+/// Atomically writes `contents` to `path` with owner-only permissions.
+///
+/// Steps: create parent directories; write a uniquely named temp file in the same directory,
+/// created with mode 0600 on Unix (never world-readable, not even briefly); `fsync` it; rename it
+/// over `path`; then `fsync` the directory (Unix) so the rename itself is durable. If any step
+/// fails the temp file is removed and an existing file at `path` is left untouched.
+pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<(), CryptoError> {
+    let io = |e: std::io::Error| CryptoError::IoError(e.to_string());
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    fs::create_dir_all(&parent).map_err(io)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| CryptoError::IoError(format!("invalid file path '{}'", path.display())))?;
+
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|_| CryptoError::RngFailure)?;
+    let tmp_path = parent.join(format!(
+        ".{}.tmp-{}",
+        file_name.to_string_lossy(),
+        hex::encode(suffix)
+    ));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        #[cfg(unix)]
+        {
+            fs::File::open(&parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io(e));
+    }
+    Ok(())
 }
 
 fn build_keystore_aad(version: u8, alg_id: u8, address_hex: &str, params: KdfParams) -> String {

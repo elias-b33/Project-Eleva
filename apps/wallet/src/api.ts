@@ -100,12 +100,15 @@ export const walletApi = {
     });
   },
 
+  /** Requires the current vault password again, not just an unlocked session. */
   exportEncryptedBackup(
     accountIndex: number,
+    vaultPassword: string,
     backupPassword: string
   ): Promise<EncryptedBackupResponse> {
     return invokeBackend<EncryptedBackupResponse>("export_encrypted_backup", {
       accountIndex,
+      vaultPassword,
       backupPassword,
     });
   },
@@ -126,21 +129,13 @@ export const walletApi = {
     });
   },
 
-  signAndSendTransfer(params: {
-    accountIndex: number;
-    recipientBech32m: string;
-    amountElv: string;
-    feeElv: string;
-    nonce: number;
-    memo: string;
-  }): Promise<SubmitTransferResult> {
+  /**
+   * Signs exactly the transfer the backend captured for `previewId` (single use, short expiry).
+   * The WebView cannot change recipient, amount, fee, nonce or memo after the review step.
+   */
+  signAndSendTransfer(previewId: string): Promise<SubmitTransferResult> {
     return invokeBackend<SubmitTransferResult>("sign_and_send_transfer", {
-      accountIndex: params.accountIndex,
-      recipientBech32m: params.recipientBech32m,
-      amountElv: params.amountElv,
-      feeElv: params.feeElv,
-      nonce: params.nonce,
-      memo: params.memo,
+      previewId,
     });
   },
 
