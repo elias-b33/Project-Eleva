@@ -17,8 +17,9 @@
 | **Wallet Key Hygiene** | OS CSPRNG entropy, BIP-39 24-word mnemonic, HKDF-SHA384 derivation, Argon2id + AES-256-GCM encrypted keystore, `Zeroizing` drop wipe, redacted `Debug` | Tauri v2 Rust-only signing boundary (no keys in JS/WebView), lock timeout, backup verification UX (M5) |
 | **Accounting & State** | Strict `u64`/`u128` checked math, release `overflow-checks = true`, zero floats, no mint opcode, staged state transition, global supply invariant checked on every block & boot | Property-based `proptest` fuzzing of monetary invariants across random transaction sequences (M6) |
 | **Serialization & Parsing** | Canonical ECBE binary encoding, pre-allocation bounds (`MAX_TX_BYTES`, `MAX_BLOCK_BYTES`, `MAX_MEMO_BYTES`), strict trailing-byte rejection | Structured `cargo-fuzz` harnesses for all decoders & validators (M6) |
-| **Persistence & Recovery** | Crash-safe ACID `redb` atomic commits; cold-restart genesis check, full state-root recomputation & supply conservation verification | Simulated crash/kill recovery test suite (M3) |
-| **Consensus & Networking** | Single-node ML-DSA-87 signed block producer (explicitly non-BFT dev mode) | Mempool DoS caps & rate-limited RPC (M3); Tendermint BFT with ML-DSA-87 QCs & equivocation detection over `libp2p` QUIC/Gossipsub (M4); documented non-PQ transport caveats |
+| **Persistence & Recovery** | Crash-safe ACID `redb` atomic commits; cold-restart genesis check, full state-root recomputation & supply conservation verification; simulated abrupt crash & torn `WriteTransaction` rollback test suite (M3) | — |
+| **Mempool & RPC** | Signature-verified DoS-bounded mempool (`max_txs`, `max_bytes`, `max_per_sender`, contiguous nonce queues, >=10% RBF, cumulative balance check); Axum REST/JSON-RPC 2.0/WS with 64 KiB body cap, sliding-window write rate limiter & testnet-only cooldown faucet (M3) | — |
+| **Consensus & Networking** | Single-node ML-DSA-87 signed block producer (explicitly non-BFT dev mode) | Tendermint BFT with ML-DSA-87 QCs & equivocation detection over `libp2p` QUIC/Gossipsub (M4); documented non-PQ transport caveats |
 | **Supply Chain** | Minimal pure-Rust core dependencies, pinned workspace versions, committed `Cargo.lock` & `rust-toolchain.toml` | `cargo audit` / `cargo deny` checks & reproducible Docker builds (M4/M6) |
 
 ---

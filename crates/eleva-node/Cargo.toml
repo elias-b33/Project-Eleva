@@ -18,6 +18,11 @@ eleva-crypto = { workspace = true }
 eleva-core = { workspace = true }
 eleva-storage = { workspace = true }
 eleva-consensus = { workspace = true }
+eleva-mempool = { workspace = true }
+eleva-rpc = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

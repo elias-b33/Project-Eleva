@@ -5,6 +5,8 @@ members = [
     "crates/eleva-core",
     "crates/eleva-storage",
     "crates/eleva-consensus",
+    "crates/eleva-mempool",
+    "crates/eleva-rpc",
     "crates/eleva-node",
     "crates/eleva-cli",
 ]
@@ -21,6 +23,8 @@ eleva-crypto = { path = "crates/eleva-crypto" }
 eleva-core = { path = "crates/eleva-core" }
 eleva-storage = { path = "crates/eleva-storage" }
 eleva-consensus = { path = "crates/eleva-consensus" }
+eleva-mempool = { path = "crates/eleva-mempool" }
+eleva-rpc = { path = "crates/eleva-rpc" }
 eleva-node = { path = "crates/eleva-node" }
 
 # Pinned Post-Quantum & Standard Cryptography
@@ -35,8 +39,15 @@ bech32 = "=0.12.0"
 bip39 = "=3.0.0"
 getrandom = "=0.4.2"
 
-# Pinned Storage, Serialization, Runtime & CLI
+# Pinned Storage, Runtime, RPC, Logging & CLI
 redb = "=5.0.1"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
+axum = { version = "=0.8.9", features = ["ws"] }
+tower = { version = "=0.5.3", features = ["util"] }
+tower-http = { version = "=0.7.1", features = ["cors", "limit"] }
+futures-util = "=0.3.34"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 thiserror = "=2.0.21"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"

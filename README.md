@@ -17,11 +17,14 @@
 - [SECURITY.md](SECURITY.md) — Security posture, cryptographic inventory, and key-hygiene rules
 - [PROGRESS.md](PROGRESS.md) — Living milestone status, test verification, and real measured benchmarks
 
-## Quick Start (M0–M2)
+## Quick Start (M0–M3)
 ```bash
 # Run full workspace test suite
 cargo test --workspace
 
 # Run the M2 end-to-end demonstration (2 PQ wallets, transfer, verify, reject forged tx, node restart persistence)
-cargo run --bin eleva-cli -- demo-m2
+cargo run --release --bin eleva-cli -- demo-m2
+
+# Start a persistent single-node devnet daemon with REST, JSON-RPC 2.0, WebSocket & testnet faucet on 127.0.0.1:8545
+cargo run --release --bin elevad -- devnet
 ```

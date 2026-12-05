@@ -216,6 +216,12 @@ impl ElevaNode {
         self.network
     }
 
+    /// Consumes this node handle and yields its configured [`Network`] and initialized
+    /// [`SingleNodeEngine`] for live RPC / networking daemons.
+    pub fn into_engine(self) -> (Network, SingleNodeEngine<RedbLedgerStore>) {
+        (self.network, self.engine)
+    }
+
     /// Cleanly shuts down the node and closes the underlying `redb` database file handle.
     pub fn shutdown(self) {
         drop(self);

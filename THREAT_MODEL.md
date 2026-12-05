@@ -84,7 +84,8 @@ We analyze five adversary classes:
 - **Threat**: Because ML-DSA-87 transactions are ~7.4 KB and signature verification is heavier than Ed25519, attackers may flood invalid signatures, send huge length prefixes to trigger OOM, bloat blocks, or spam zero-fee transactions.
 - **Controls**:
   - **[IMPLEMENTED — M1/M2]**: Pre-allocation length bounds in ECBE decoder (`MAX_TX_BYTES = 16 KiB`, `MAX_MEMO_BYTES = 128 B`, `MAX_BLOCK_BYTES = 2 MiB`, `MAX_BLOCK_TXS = 256`); cheap structural/address/fee/nonce checks execute **before** expensive ML-DSA-87 signature verification; mandatory configurable `min_tx_fee`.
-  - **[PROPOSED / PLANNED — M3/M4]**: Mempool hard byte/count caps, per-sender queued tx cap, fee-based eviction, Axum HTTP body-size cap & rate limiting, Gossipsub peer scoring & message size cap.
+  - **[IMPLEMENTED — M3]**: Mempool hard byte (`32 MiB`) and count (`4,096`) caps, per-sender queued tx cap (`32`), cumulative queued balance checks, >=10% Replace-By-Fee anti-spam threshold, lowest-fee tail eviction, Axum 64 KiB HTTP body-size cap, sliding-window write rate limiter, and per-address testnet faucet cooldown.
+  - **[PROPOSED / PLANNED — M4]**: Gossipsub peer scoring & P2P message size cap.
 
 ### T10. Integer Overflow & Underflow
 - **Threat**: Wrapping arithmetic on balances, `amount + fee`, `nonce + 1`, or supply totals causes negative balances, free money, or nonce wraparound.
