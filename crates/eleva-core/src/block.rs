@@ -177,6 +177,9 @@ impl CanonicalCodec for Block {
                 max: MAX_BLOCK_TXS,
             });
         }
+        // The limit applies to this block's own encoding, not to whatever the encoder already
+        // holds (a block is also encoded inside proposals, WAL records and multi-block messages).
+        let start = enc.as_bytes().len();
         self.header.encode_to(enc)?;
         let count = u32::try_from(self.transactions.len())
             .map_err(|_| CoreError::Encoding("tx count exceeds u32".into()))?;
@@ -184,25 +187,33 @@ impl CanonicalCodec for Block {
         for tx in &self.transactions {
             tx.encode_to(enc)?;
         }
-        if enc.as_bytes().len() > MAX_BLOCK_BYTES {
+        let len = enc.as_bytes().len() - start;
+        if len > MAX_BLOCK_BYTES {
             return Err(CoreError::SizeLimitExceeded {
                 field: "block",
-                actual: enc.as_bytes().len(),
+                actual: len,
                 max: MAX_BLOCK_BYTES,
             });
         }
         Ok(())
     }
 
+    /// Bounded by the bytes this block consumes, checked after every transaction, so a block
+    /// embedded in a larger message (followed by a QC or signature) is not rejected because of
+    /// the bytes that follow it.
     fn decode_from(dec: &mut Decoder<'_>) -> Result<Self, CoreError> {
         let start_rem = dec.remaining();
-        if start_rem > MAX_BLOCK_BYTES {
-            return Err(CoreError::SizeLimitExceeded {
-                field: "block",
-                actual: start_rem,
-                max: MAX_BLOCK_BYTES,
-            });
-        }
+        let consumed = |dec: &Decoder<'_>| -> Result<(), CoreError> {
+            let consumed = start_rem.saturating_sub(dec.remaining());
+            if consumed > MAX_BLOCK_BYTES {
+                return Err(CoreError::SizeLimitExceeded {
+                    field: "block",
+                    actual: consumed,
+                    max: MAX_BLOCK_BYTES,
+                });
+            }
+            Ok(())
+        };
         let header = BlockHeader::decode_from(dec)?;
         let count = dec.read_u32("block.tx_count")? as usize;
         if count > MAX_BLOCK_TXS {
@@ -215,19 +226,28 @@ impl CanonicalCodec for Block {
         let mut transactions = Vec::with_capacity(count);
         for _ in 0..count {
             transactions.push(Transaction::decode_from(dec)?);
+            consumed(dec)?;
         }
-        let consumed = start_rem.saturating_sub(dec.remaining());
-        if consumed > MAX_BLOCK_BYTES {
-            return Err(CoreError::SizeLimitExceeded {
-                field: "block",
-                actual: consumed,
-                max: MAX_BLOCK_BYTES,
-            });
-        }
+        consumed(dec)?;
         Ok(Self {
             header,
             transactions,
         })
+    }
+
+    /// A standalone encoded block is the whole input, so oversized input is rejected up front.
+    fn decode_canonical(bytes: &[u8]) -> Result<Self, CoreError> {
+        if bytes.len() > MAX_BLOCK_BYTES {
+            return Err(CoreError::SizeLimitExceeded {
+                field: "block",
+                actual: bytes.len(),
+                max: MAX_BLOCK_BYTES,
+            });
+        }
+        let mut dec = Decoder::new(bytes);
+        let block = Self::decode_from(&mut dec)?;
+        dec.finish()?;
+        Ok(block)
     }
 }
 
