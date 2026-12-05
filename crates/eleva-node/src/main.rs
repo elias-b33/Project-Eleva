@@ -518,7 +518,7 @@ async fn run_testnet_validator(
         Arc::clone(&store),
         &genesis,
         validators,
-        local_kp,
+        local_kp.clone(),
         &wal_path,
     )?;
     engine.set_epoch_length(epoch_length);
@@ -551,7 +551,8 @@ async fn run_testnet_validator(
         Network::Testnet.chain_id(),
         vec![listen_addr],
         boot_addrs,
-    );
+    )
+    .with_pq_identity_keypair(local_kp);
     let (p2p, mut p2p_events) =
         spawn_p2p_with_peers_counter(p2p_cfg, service.active_peers_handle())?;
 
@@ -560,6 +561,7 @@ async fn run_testnet_validator(
     println!("  PROJECT ELEVA (ELV) — TENDERMINT BFT TESTNET VALIDATOR #{validator_index}/{validator_count}");
     println!("  NOTICE: EXPERIMENTAL TESTNET ONLY — deterministic keys, ZERO real value");
     println!("  Consensus        : Tendermint BFT (quorum >= {}/{validator_count} ML-DSA-87 QCs)", engine.validators().quorum_threshold());
+    println!("  PQ Transport     : Hybrid ML-KEM-1024 + X25519 + ML-DSA-87 (/eleva/v1/pq/1.0.0)");
     println!("  Validator addr   : {}", engine.local_address().to_bech32m(Network::Testnet)?);
     println!("  Local PeerId     : {}", p2p.local_peer_id());
     println!("  Tip height       : {} ({})", st.tip_height, st.tip_hash);
@@ -591,7 +593,15 @@ async fn run_testnet_validator(
                             info!("libp2p listening on {addr}");
                         }
                         P2pEvent::PeerConnected(peer) => {
-                            info!(%peer, active_peers = bft_p2p.connected_peers_count(), "peer connected");
+                            info!(
+                                %peer,
+                                active_peers = bft_p2p.connected_peers_count(),
+                                pq_sessions = bft_p2p.pq_session_count(),
+                                "peer connected"
+                            );
+                            if bft_p2p.local_peer_id() < peer {
+                                let _ = bft_p2p.establish_pq_session(peer).await;
+                            }
                             let _ = bft_p2p.request_sync(peer, SyncRequest::GetStatus).await;
                         }
                         P2pEvent::PeerDisconnected(peer) => {

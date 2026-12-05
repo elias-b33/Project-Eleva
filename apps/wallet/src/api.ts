@@ -5,10 +5,14 @@ import type {
   EncryptedBackupResponse,
   PublicAccountInfo,
   RpcFaucetResponse,
+  SignedBroadcastPackage,
   SubmitTransferResult,
   TransferConfirmationPreview,
+  UnsignedSigningPackage,
+  VerifiedAirGapSummary,
   WalletNetwork,
   WalletStatus,
+  WatchOnlyAccount,
 } from "./types";
 
 /**
@@ -162,6 +166,72 @@ export const walletApi = {
     return invokeBackend<RpcFaucetResponse>("request_faucet", {
       accountIndex,
     });
+  },
+
+  exportWatchOnlyAccount(accountIndex: number): Promise<WatchOnlyAccount> {
+    return invokeBackend<WatchOnlyAccount>("export_watch_only_account", {
+      accountIndex,
+    });
+  },
+
+  prepareUnsignedAirgapTx(params: {
+    fromAddress: string;
+    toAddress: string;
+    amountElv: string;
+    feeElv: string;
+    nonce: number;
+    memo: string;
+  }): Promise<UnsignedSigningPackage> {
+    return invokeBackend<UnsignedSigningPackage>("prepare_unsigned_airgap_tx", {
+      fromAddress: params.fromAddress,
+      toAddress: params.toAddress,
+      amountElv: params.amountElv,
+      feeElv: params.feeElv,
+      nonce: params.nonce,
+      memo: params.memo,
+    });
+  },
+
+  inspectUnsignedAirgapPackage(
+    packageJson: string
+  ): Promise<UnsignedSigningPackage> {
+    return invokeBackend<UnsignedSigningPackage>(
+      "inspect_unsigned_airgap_package",
+      { packageJson }
+    );
+  },
+
+  signAirgapPackageOffline(
+    packageJson: string,
+    accountIndex: number
+  ): Promise<SignedBroadcastPackage> {
+    return invokeBackend<SignedBroadcastPackage>("sign_airgap_package_offline", {
+      packageJson,
+      accountIndex,
+    });
+  },
+
+  verifySignedAirgapPackage(
+    signedJson: string,
+    unsignedJsonOpt?: string | null
+  ): Promise<VerifiedAirGapSummary> {
+    return invokeBackend<VerifiedAirGapSummary>("verify_signed_airgap_package", {
+      signedJson,
+      unsignedJsonOpt: unsignedJsonOpt?.trim() ? unsignedJsonOpt.trim() : null,
+    });
+  },
+
+  broadcastSignedAirgapPackage(
+    signedJson: string,
+    unsignedJsonOpt?: string | null
+  ): Promise<SubmitTransferResult> {
+    return invokeBackend<SubmitTransferResult>(
+      "broadcast_signed_airgap_package",
+      {
+        signedJson,
+        unsignedJsonOpt: unsignedJsonOpt?.trim() ? unsignedJsonOpt.trim() : null,
+      }
+    );
   },
 };
 

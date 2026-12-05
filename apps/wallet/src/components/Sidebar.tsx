@@ -10,6 +10,7 @@ import {
   Server,
   Shield,
   ShieldCheck,
+  WifiOff,
 } from "lucide-react";
 import {
   formatAutoLockShort,
@@ -143,6 +144,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <ArrowDownLeft size={16} />
           Receive
+        </button>
+        <button
+          type="button"
+          className={`nav-item ${activeTab === "airgap" ? "active" : ""}`}
+          onClick={() => onSelectTab("airgap")}
+        >
+          <WifiOff size={16} />
+          Air-Gap Signer
         </button>
         <button
           type="button"

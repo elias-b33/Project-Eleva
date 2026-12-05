@@ -1317,6 +1317,79 @@ textarea.input {
   padding: 12px;
 }
 
+/* Air-Gap Cold-Signing Panel */
+.airgap-mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.airgap-mode-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 0.83rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.airgap-mode-tab:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.airgap-mode-tab.active {
+  background: var(--bg-elevated);
+  border-color: rgba(34, 211, 238, 0.4);
+  color: var(--accent-cyan);
+}
+
+.sas-badge-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-radius: var(--radius-md);
+  background:
+    linear-gradient(135deg, rgba(34, 211, 238, 0.12), rgba(16, 185, 129, 0.1));
+  border: 1px solid rgba(34, 211, 238, 0.45);
+}
+
+.sas-code {
+  font-family: var(--font-mono);
+  font-size: 1.75rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--accent-cyan);
+  text-shadow: 0 0 18px rgba(34, 211, 238, 0.35);
+}
+
+.airgap-textarea {
+  min-height: 140px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.pill-danger {
+  background: var(--accent-danger-dim);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.3);
+}
+
 @keyframes spin {
   from {
     transform: rotate(0deg);
@@ -1343,6 +1416,9 @@ textarea.input {
     grid-template-columns: repeat(3, 1fr);
   }
   .timeout-preset-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .airgap-mode-tabs {
     grid-template-columns: repeat(2, 1fr);
   }
 }

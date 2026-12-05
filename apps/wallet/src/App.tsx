@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { isTauriRuntime, walletApi } from "./api";
+import { AirGapPanel } from "./components/AirGapPanel";
 import { BackupSecurityPanel } from "./components/BackupSecurityPanel";
 import { OnboardingView } from "./components/OnboardingView";
 import { OverviewPanel } from "./components/OverviewPanel";
@@ -325,6 +326,16 @@ export const App: React.FC = () => {
 
         {activeTab === "receive" && (
           <ReceivePanel status={status} account={activeAccount} />
+        )}
+
+        {activeTab === "airgap" && (
+          <AirGapPanel
+            status={status}
+            account={activeAccount}
+            allAccounts={status.accounts}
+            accountState={accountState}
+            onBroadcastComplete={refreshActiveAccount}
+          />
         )}
 
         {activeTab === "security" && (

@@ -9,6 +9,7 @@ use eleva_core::{
     Block, CanonicalCodec, CoreError, Decoder, Encoder, MAX_BLOCK_BYTES, PROTOCOL_VERSION_V1,
 };
 use eleva_crypto::Hash384;
+use eleva_crypto::pq_transport::{MAX_PQ_FRAME_CIPHERTEXT, MAX_PQ_HANDSHAKE_BYTES};
 use libp2p::StreamProtocol;
 use libp2p::futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response;
@@ -23,6 +24,19 @@ pub const TOPIC_CONSENSUS: &str = "/eleva/v1/consensus";
 
 /// Request-Response stream protocol ID for block & status catch-up synchronization.
 pub const SYNC_PROTOCOL: &str = "/eleva/v1/sync/1.0.0";
+
+/// Request-Response stream protocol ID for hybrid Post-Quantum transport handshake and
+/// `AES-256-GCM` authenticated session framing (`ML-KEM-1024 + X25519 + ML-DSA-87`).
+pub const PQ_TRANSPORT_PROTOCOL: &str = "/eleva/v1/pq/1.0.0";
+
+/// Hard anti-DoS cap on a serialized PQ handshake message (32 KiB).
+pub const MAX_PQ_HANDSHAKE_FRAME_BYTES: usize = MAX_PQ_HANDSHAKE_BYTES;
+
+/// Hard anti-DoS cap on a serialized [`PqTransportRequest`] frame (4 MiB ciphertext + framing).
+pub const MAX_PQ_TRANSPORT_REQUEST_BYTES: usize = MAX_PQ_FRAME_CIPHERTEXT + 128;
+
+/// Hard anti-DoS cap on a serialized [`PqTransportResponse`] frame (4 MiB ciphertext + framing).
+pub const MAX_PQ_TRANSPORT_RESPONSE_BYTES: usize = MAX_PQ_FRAME_CIPHERTEXT + 128;
 
 /// Maximum Gossipsub payload size in bytes (4 MiB — comfortably accommodates 2 MiB ML-DSA-87 blocks + QC).
 pub const MAX_GOSSIP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -362,6 +376,268 @@ impl request_response::Codec for ElevaSyncCodec {
     }
 }
 
+/// Canonical hybrid post-quantum transport request sent over [`PQ_TRANSPORT_PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PqTransportRequest {
+    /// Serialized [`eleva_crypto::pq_transport::PqHandshakeInit`] (bounded to 32 KiB).
+    HandshakeInit(Vec<u8>),
+    /// Authenticated `AES-256-GCM` frame bound to an established hybrid PQ session.
+    EncryptedFrame {
+        session_id: Hash384,
+        seq: u64,
+        ciphertext: Vec<u8>,
+    },
+}
+
+impl CanonicalCodec for PqTransportRequest {
+    fn encode_to(&self, enc: &mut Encoder) -> Result<(), CoreError> {
+        enc.write_u8(PROTOCOL_VERSION_V1);
+        match self {
+            Self::HandshakeInit(raw) => {
+                if raw.len() > MAX_PQ_HANDSHAKE_FRAME_BYTES {
+                    return Err(CoreError::SizeLimitExceeded {
+                        field: "pq_req.handshake_init",
+                        actual: raw.len(),
+                        max: MAX_PQ_HANDSHAKE_FRAME_BYTES,
+                    });
+                }
+                enc.write_u8(0x01);
+                enc.write_bytes(raw)?;
+                Ok(())
+            }
+            Self::EncryptedFrame {
+                session_id,
+                seq,
+                ciphertext,
+            } => {
+                if ciphertext.len() > MAX_PQ_FRAME_CIPHERTEXT {
+                    return Err(CoreError::SizeLimitExceeded {
+                        field: "pq_req.ciphertext",
+                        actual: ciphertext.len(),
+                        max: MAX_PQ_FRAME_CIPHERTEXT,
+                    });
+                }
+                enc.write_u8(0x02);
+                enc.write_fixed(session_id.as_bytes());
+                enc.write_u64(*seq);
+                enc.write_bytes(ciphertext)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn decode_from(dec: &mut Decoder<'_>) -> Result<Self, CoreError> {
+        let version = dec.read_u8("pq_req.version")?;
+        if version != PROTOCOL_VERSION_V1 {
+            return Err(CoreError::UnsupportedVersion {
+                expected: PROTOCOL_VERSION_V1,
+                actual: version,
+            });
+        }
+        match dec.read_u8("pq_req.tag")? {
+            0x01 => {
+                let raw = dec.read_bytes("pq_req.handshake_init", MAX_PQ_HANDSHAKE_FRAME_BYTES)?;
+                Ok(Self::HandshakeInit(raw))
+            }
+            0x02 => {
+                let session_id = Hash384(dec.read_fixed::<48>("pq_req.session_id")?);
+                let seq = dec.read_u64("pq_req.seq")?;
+                let ciphertext = dec.read_bytes("pq_req.ciphertext", MAX_PQ_FRAME_CIPHERTEXT)?;
+                Ok(Self::EncryptedFrame {
+                    session_id,
+                    seq,
+                    ciphertext,
+                })
+            }
+            other => Err(CoreError::Encoding(format!(
+                "unknown PQ transport request tag 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+/// Canonical hybrid post-quantum transport response returned over [`PQ_TRANSPORT_PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PqTransportResponse {
+    /// Serialized [`eleva_crypto::pq_transport::PqHandshakeResponse`] (bounded to 32 KiB).
+    HandshakeResponse(Vec<u8>),
+    /// Authenticated delivery acknowledgment for an inbound encrypted frame.
+    Ack { session_id: Hash384, seq: u64 },
+    /// Optional authenticated `AES-256-GCM` response frame bound to the same PQ session.
+    EncryptedFrame {
+        session_id: Hash384,
+        seq: u64,
+        ciphertext: Vec<u8>,
+    },
+    /// Bounded human-readable error message when a peer rejects a PQ frame or handshake.
+    Error(String),
+}
+
+impl CanonicalCodec for PqTransportResponse {
+    fn encode_to(&self, enc: &mut Encoder) -> Result<(), CoreError> {
+        enc.write_u8(PROTOCOL_VERSION_V1);
+        match self {
+            Self::HandshakeResponse(raw) => {
+                if raw.len() > MAX_PQ_HANDSHAKE_FRAME_BYTES {
+                    return Err(CoreError::SizeLimitExceeded {
+                        field: "pq_resp.handshake_response",
+                        actual: raw.len(),
+                        max: MAX_PQ_HANDSHAKE_FRAME_BYTES,
+                    });
+                }
+                enc.write_u8(0x01);
+                enc.write_bytes(raw)?;
+                Ok(())
+            }
+            Self::Ack { session_id, seq } => {
+                enc.write_u8(0x02);
+                enc.write_fixed(session_id.as_bytes());
+                enc.write_u64(*seq);
+                Ok(())
+            }
+            Self::EncryptedFrame {
+                session_id,
+                seq,
+                ciphertext,
+            } => {
+                if ciphertext.len() > MAX_PQ_FRAME_CIPHERTEXT {
+                    return Err(CoreError::SizeLimitExceeded {
+                        field: "pq_resp.ciphertext",
+                        actual: ciphertext.len(),
+                        max: MAX_PQ_FRAME_CIPHERTEXT,
+                    });
+                }
+                enc.write_u8(0x03);
+                enc.write_fixed(session_id.as_bytes());
+                enc.write_u64(*seq);
+                enc.write_bytes(ciphertext)?;
+                Ok(())
+            }
+            Self::Error(msg) => {
+                let bytes = msg.as_bytes();
+                if bytes.len() > MAX_SYNC_ERROR_BYTES {
+                    return Err(CoreError::SizeLimitExceeded {
+                        field: "pq_resp.error",
+                        actual: bytes.len(),
+                        max: MAX_SYNC_ERROR_BYTES,
+                    });
+                }
+                enc.write_u8(0x04);
+                enc.write_bytes(bytes)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn decode_from(dec: &mut Decoder<'_>) -> Result<Self, CoreError> {
+        let version = dec.read_u8("pq_resp.version")?;
+        if version != PROTOCOL_VERSION_V1 {
+            return Err(CoreError::UnsupportedVersion {
+                expected: PROTOCOL_VERSION_V1,
+                actual: version,
+            });
+        }
+        match dec.read_u8("pq_resp.tag")? {
+            0x01 => {
+                let raw =
+                    dec.read_bytes("pq_resp.handshake_response", MAX_PQ_HANDSHAKE_FRAME_BYTES)?;
+                Ok(Self::HandshakeResponse(raw))
+            }
+            0x02 => {
+                let session_id = Hash384(dec.read_fixed::<48>("pq_resp.session_id")?);
+                let seq = dec.read_u64("pq_resp.seq")?;
+                Ok(Self::Ack { session_id, seq })
+            }
+            0x03 => {
+                let session_id = Hash384(dec.read_fixed::<48>("pq_resp.session_id")?);
+                let seq = dec.read_u64("pq_resp.seq")?;
+                let ciphertext = dec.read_bytes("pq_resp.ciphertext", MAX_PQ_FRAME_CIPHERTEXT)?;
+                Ok(Self::EncryptedFrame {
+                    session_id,
+                    seq,
+                    ciphertext,
+                })
+            }
+            0x04 => {
+                let err_bytes = dec.read_bytes("pq_resp.error", MAX_SYNC_ERROR_BYTES)?;
+                let msg = String::from_utf8(err_bytes).map_err(|_| {
+                    CoreError::Encoding("pq_resp.error contains invalid UTF-8".into())
+                })?;
+                Ok(Self::Error(msg))
+            }
+            other => Err(CoreError::Encoding(format!(
+                "unknown PQ transport response tag 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+/// Strict length-prefixed canonical ECBE codec for [`PQ_TRANSPORT_PROTOCOL`].
+#[derive(Debug, Clone, Default)]
+pub struct ElevaPqCodec;
+
+impl request_response::Codec for ElevaPqCodec {
+    type Protocol = StreamProtocol;
+    type Request = PqTransportRequest;
+    type Response = PqTransportResponse;
+
+    async fn read_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Request>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let payload = read_framed(io, MAX_PQ_TRANSPORT_REQUEST_BYTES).await?;
+        PqTransportRequest::decode_canonical(&payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Response>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let payload = read_framed(io, MAX_PQ_TRANSPORT_RESPONSE_BYTES).await?;
+        PqTransportResponse::decode_canonical(&payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        req: Self::Request,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        let payload = req
+            .encode_canonical()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        write_framed(io, &payload, MAX_PQ_TRANSPORT_REQUEST_BYTES).await
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        res: Self::Response,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        let payload = res
+            .encode_canonical()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        write_framed(io, &payload, MAX_PQ_TRANSPORT_RESPONSE_BYTES).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +725,52 @@ mod tests {
             .await
             .expect_err("zero-length frame must be rejected");
         assert_eq!(zero_err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn pq_transport_canonical_roundtrip_and_bounds() {
+        let reqs = [
+            PqTransportRequest::HandshakeInit(vec![0xAB; 128]),
+            PqTransportRequest::EncryptedFrame {
+                session_id: Hash384([0x33; 48]),
+                seq: 7,
+                ciphertext: vec![0xCD; 64],
+            },
+        ];
+        for req in reqs {
+            let encoded = req.encode_canonical().expect("encode pq req");
+            assert_eq!(
+                PqTransportRequest::decode_canonical(&encoded).expect("decode pq req"),
+                req
+            );
+        }
+
+        let resps = [
+            PqTransportResponse::HandshakeResponse(vec![0xEF; 128]),
+            PqTransportResponse::Ack {
+                session_id: Hash384([0x44; 48]),
+                seq: 7,
+            },
+            PqTransportResponse::EncryptedFrame {
+                session_id: Hash384([0x44; 48]),
+                seq: 8,
+                ciphertext: vec![0x99; 48],
+            },
+            PqTransportResponse::Error("rejected".into()),
+        ];
+        for resp in resps {
+            let encoded = resp.encode_canonical().expect("encode pq resp");
+            assert_eq!(
+                PqTransportResponse::decode_canonical(&encoded).expect("decode pq resp"),
+                resp
+            );
+        }
+
+        let oversized_hs =
+            PqTransportRequest::HandshakeInit(vec![0u8; MAX_PQ_HANDSHAKE_FRAME_BYTES + 1]);
+        assert!(matches!(
+            oversized_hs.encode_canonical(),
+            Err(CoreError::SizeLimitExceeded { .. })
+        ));
     }
 }

@@ -12,7 +12,10 @@
 pub mod address;
 pub mod error;
 pub mod hash;
+pub mod pq_transport;
+pub mod side_channel;
 pub mod signature;
+pub mod signer;
 pub mod wallet;
 
 pub use address::{ADDRESS_RAW_LEN, ADDRESS_VERSION_V1, Address, Network};
@@ -22,11 +25,22 @@ pub use hash::{
     TAG_MERKLE_NODE, TAG_STATE_LEAF, TAG_TXID, TAG_VOTE, merkle_root, raw_sha384, tagged_hash,
     tagged_hash_parts,
 };
+pub use pq_transport::{
+    MAX_PQ_FRAME_CIPHERTEXT, MAX_PQ_FRAME_PLAINTEXT, MAX_PQ_HANDSHAKE_BYTES, ML_KEM_1024_CT_LEN,
+    ML_KEM_1024_EK_LEN, PQ_TRANSPORT_VERSION_V1, PqEncryptedFrame, PqHandshakeInit,
+    PqHandshakeResponse, PqInitiatorState, PqSessionCipher, pq_transport_signing_context,
+    respond_pq_handshake,
+};
+pub use side_channel::{
+    DUDECT_THRESHOLD, TimingAuditCase, TimingAuditReport, WelchAccumulator, ct_eq_bytes,
+    ct_eq_hash384, ct_select_u64, run_dudect_timing_suite,
+};
 pub use signature::{
     KeyPair, MAX_FIPS204_CONTEXT_LEN, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN, ML_DSA_87_SK_LEN,
     PublicKey, SecretKey, Signature, SignatureAlgorithm, block_signing_context, tx_signing_context,
     vote_signing_context,
 };
+pub use signer::ExternalSigner;
 #[cfg(feature = "slh-dsa")]
 pub use signature::{
     SLH_DSA_SHA2_256S_PK_LEN, SLH_DSA_SHA2_256S_SIG_LEN, SLH_DSA_SHA2_256S_SK_LEN,

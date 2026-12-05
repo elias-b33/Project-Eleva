@@ -14,22 +14,24 @@
 
 ---
 
-## Verification Matrix (Complete M0–M6 + Hardening Sprint)
+## Verification Matrix (Complete M0–M6 + Defense & Audit-Readiness Hardening)
 
 Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASSED (0 warnings across 10 crates)**
 - `cargo clippy --manifest-path apps/wallet/src-tauri/Cargo.toml --all-targets -- -D warnings`: **PASSED (0 warnings)**
-- `cargo test --workspace`: **98 passed, 0 failed, 0 ignored**
-  - `eleva-crypto` (`security_vectors.rs` 12 + `slh_dsa_agility.rs` 3): **15 passed** (ML-DSA-87 + default-enabled NIST FIPS 205 `SLH-DSA-SHA2-256s` & `SLH-DSA-SHAKE-256s`)
-  - `eleva-core` (`security_invariants.rs` 9 + `property_invariants.rs` 4 + `fuzz_corpus_regression.rs` 4 + `vesting_vaults_staking.rs` 5): **22 passed** (256-case `proptest` suites, 6,400+ fuzz mutations, vesting locks, dual-signed Hybrid Quantum Vaults & PoS slashing)
+- `cargo test --workspace`: **113 passed, 0 failed, 0 ignored**
+  - `eleva-crypto` (unit 2 + `security_vectors.rs` 12 + `slh_dsa_agility.rs` 3 + `side_channel_and_kat.rs` 3): **20 passed** (3-way ML-DSA-87 `fips204`/`ml-dsa`/`libcrux-ml-dsa`, 2-way ML-KEM-1024 `fips203`/`ml-kem` + implicit rejection, FIPS 205 SLH-DSA, `subtle` constant-time helpers, Welch's t-test harness & hybrid PQ transport unit tests)
+  - `eleva-core` (`security_invariants.rs` 9 + `property_invariants.rs` 4 + `fuzz_corpus_regression.rs` 4 + `vesting_vaults_staking.rs` 5 + `offline_airgap.rs` 4): **26 passed** (256-case `proptest` suites, 6,400+ fuzz mutations, vesting locks, Hybrid Quantum Vaults, PoS slashing & air-gapped cold-signing / anti-deception / 2-device vault co-signing)
   - `eleva-storage` (unit 4 + `persistence.rs` 6 + `crash_recovery.rs` 3 + `extended_persistence.rs` 3): **16 passed** (ACID `redb` vesting/vaults/staking/BLOCK_QCS persistence, raw tamper detection & `StateSnapshot` fast-sync export/restore)
   - `eleva-consensus` (`single_node.rs` 3 + `tendermint_bft.rs` 6 + `bft_wal_and_slashing.rs` 5): **14 passed** (fsynced `bft.wal`, PoS slashing bridge, durable `BLOCK_QCS` across cold restart & dynamic epoch PoS validator rotation)
   - `eleva-mempool` (`mempool_tests.rs`): **10 passed**
-  - `eleva-network` (unit 3 + `p2p_sync.rs` 3 + `hardening.rs` 4): **10 passed** (QUIC/TCP Gossipsub, sync, Kademlia DHT & automatic strike-based peer banning)
+  - `eleva-network` (unit 4 + `p2p_sync.rs` 3 + `hardening.rs` 4 + `pq_transport.rs` 5): **16 passed** (QUIC/TCP Gossipsub, sync, Kademlia DHT, strike-based peer banning & live 2-node Hybrid `ML-KEM-1024 + X25519 + ML-DSA-87 + AES-256-GCM` PQ tunnel)
   - `eleva-rpc` (`rpc_api.rs`): **9 passed** (REST + JSON-RPC 2.0 + RFC 6455 WebSocket + vesting/vaults/staking endpoints + faucet rate limits)
   - `eleva-node` (`node_lifecycle.rs` 1 + `rpc_restart.rs` 1): **2 passed**
-- `cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml`: **9 passed, 0 failed** (including Rust-enforced idle auto-lock & secret zeroization test)
-- **Total Rust Tests**: **107/107 passed, 0 failed, 0 ignored**
+- `cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml`: **12 passed, 0 failed** (Rust vault isolation, idle auto-lock & air-gap watch-only / cold-signing anti-deception tests)
+- **Total Rust Tests**: **125/125 passed, 0 failed, 0 ignored**
+- `cargo run --bin eleva-cli -- airgap-demo`: **PASSED** (Watch-Only export, ML-DSA-87 air-gap sign, hot-host deception & package-swap rejection, 2-device ML-DSA-87 + SLH-DSA Hybrid Vault co-signing)
+- `cargo run --release --bin eleva-bench -- --timing-audit`: **PASSED** (all 4 secret-dependent ops `|t| < 1.70`, well below Dudect `4.5` threshold)
 - `cargo bench -p eleva-bench --bench crypto_and_core -- --test`: **PASSED (7 Criterion benchmark groups)**
 - `apps/explorer`: `npx.cmd tsc --noEmit` (**0 errors**) + `npm.cmd run build` (Next.js 16.5.0 **clean**)
 - `apps/wallet`: `npx.cmd tsc --noEmit` (**0 errors**) + `npm.cmd run build` (Vite 8.4.1 **clean**)
@@ -84,9 +86,26 @@ Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
 
 - **Net On-Disk Growth**: **`25,550.8 B/tx`** (`24.95 KiB/tx`) | **`127,754.2 B/block`** (`124.76 KiB/block`, 5 txs/block) | **`2.91×`** amplification over raw ECBE (includes `redb` B-tree pages + `tx_index` + `account_tx_history` + `accounts`).
 
+### 9. Statistical Timing Side-Channel Verification (`eleva-bench --timing-audit`, Dudect Welch's t-test, 2,000 samples/class)
+| Operation | Mean Class A (ns) | Mean Class B (ns) | Welch `|t|` | Threshold (`4.5`) | Result |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `ct_eq_bytes_48B` (`subtle`) | `239.85` | `243.51` | **`1.328`** | `< 4.5` | **PASS** |
+| `sha384_tagged_hash_256B` | `668.67` | `678.72` | **`1.695`** | `< 4.5` | **PASS** |
+| `aes256gcm_tag_reject` | `155.50` | `159.59` | **`0.478`** | `< 4.5` | **PASS** |
+| `ml_kem_1024_decaps_implicit_reject` (`fips203`) | `104,570.85` | `105,136.30` | **`0.653`** | `< 4.5` | **PASS** |
+| `ml_dsa_87_verify_mismatch` (public verify `HintBitUnpack`) | `336,718.90` | `51,052.45` | `108.971` | public-only | Expected public early-reject (validates detector sensitivity; zero secret material) |
+
+> **Honest Caveat**: Software Welch's t-tests on a shared OS detect gross data-dependent timing branches and do **not** replace external third-party cryptography audits, FIPS 140-3 CMVP certification, or bare-metal oscilloscope EM/power lab evaluation.
+
 ---
 
 ## Changelog
+
+### 2026-12-05 — Hybrid PQ P2P Tunnel, Air-Gapped Cold Signing, Side-Channel & Audit Package + `v0.1.0-testnet` Release (125/125 Rust Tests Passing)
+- **Published `v0.1.0-testnet` GitHub Prerelease**: All 7/7 release jobs passed, publishing 14 verified assets (Linux/Windows/macOS `elevad` + `eleva-cli` archives, Tauri v2 Desktop Wallet `.exe`/`.msi`/`.dmg`/`.deb` installers, and `.sha384` checksums).
+- **Hybrid Post-Quantum P2P Tunnel (`eleva-crypto::pq_transport` + `eleva-network` + `elevad`)**: Implemented mutually authenticated `NIST FIPS 203 ML-KEM-1024 + X25519 + ML-DSA-87 + HKDF-SHA384 + AES-256-GCM` encrypted session framing over `/eleva/v1/pq/1.0.0` with strict monotonic anti-replay sequencing, `Zeroizing` key wipe, redacted `Debug`, automatic strike-based banning of forged handshakes/frames, and auto-negotiation on `elevad testnet` peer connect (**16/16** network tests).
+- **Air-Gapped Cold-Signing & Watch-Only Wallet (`eleva-crypto::signer`, `eleva-core::offline`, `eleva-cli`, `apps/wallet`)**: Implemented `ExternalSigner` trait, `WatchOnlyAccount`, `UnsignedSigningPackage` with anti-deception ECBE cross-check + visual `XXXX-XXXX` SAS fingerprints, `SignedBroadcastPackage`, 2-device `ML-DSA-87 + SLH-DSA` Hybrid Quantum Vault offline co-signing, `eleva-cli airgap-*` commands + live `airgap-demo`, and the Tauri v2 Desktop Wallet **Air-Gap Signer** tab (**26/26** core tests, **12/12** wallet tests).
+- **Side-Channel Hardening, 3-Way/2-Way Differential Verification & Audit Package**: Added `subtle 2.6.1` constant-time primitives, 3-way ML-DSA-87 cross-verification (`fips204 0.5.0` vs RustCrypto `ml-dsa 0.1.2` vs Cryspen Hax/F*-extracted `libcrux-ml-dsa 0.0.12`), 2-way ML-KEM-1024 cross-verification (`fips203 0.5.0` vs RustCrypto `ml-kem 0.3.4` including FIPS 203 implicit rejection), Dudect Welch's t-test harness (`eleva-bench --timing-audit`), and external auditor dossier `docs/AUDIT_PACKAGE.md` (**20/20** crypto tests).
 
 ### 2026-12-05 — Protocol Hardening Sprint & Public Launch Prep (107/107 Rust Tests Passing)
 - **Public Repository**: Opened `github.com/elias-b33/Project-Eleva` publicly with repository description & 10 discoverability topics; verified 5/5 GitHub Actions CI green (including `cargo-audit` RustSec scan across root + Tauri `Cargo.lock` with 0 vulnerabilities).

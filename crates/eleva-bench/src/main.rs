@@ -1315,8 +1315,75 @@ fn print_markdown_report(
     );
 }
 
+fn run_timing_audit_cli() {
+    const SAMPLES_PER_CLASS: usize = 2_000;
+    let rustc_version = env!("ELEVA_RUSTC_VERSION");
+    let report = eleva_crypto::side_channel::run_dudect_timing_suite(SAMPLES_PER_CLASS);
+
+    println!("# Project Eleva (`ELV`) — Dudect-Style Welch's t-test Timing Side-Channel Audit");
+    println!();
+    println!("| Parameter | Value |");
+    println!("| :--- | :--- |");
+    println!(
+        "| **Host Target** | `{}` / `{}` |",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("| **Rust Compiler** | `{rustc_version}` |");
+    println!("| **Build Profile** | `{}` |", format_build_profile());
+    println!("| **Samples per Class** | `{SAMPLES_PER_CLASS}` (balanced pseudorandom interleaving) |");
+    println!(
+        "| **Significance Cutoff** | `|t| < {:.1}` (Dudect two-sided $p < 10^{{-5}}$) |",
+        eleva_crypto::side_channel::DUDECT_THRESHOLD
+    );
+    println!();
+    println!(
+        "| Operation | Samples/Class | Mean Class A (ns) | Mean Class B (ns) | Welch `t` | `|t|` | Threshold | Status |"
+    );
+    println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+    for case in &report.cases {
+        let status = if case.within_threshold {
+            "PASS (|t| < 4.5)"
+        } else if case.name == "ml_dsa_87_verify_mismatch" {
+            "EXPECTED PUBLIC EARLY-REJECT*"
+        } else {
+            "REVIEW (|t| >= 4.5)"
+        };
+        println!(
+            "| `{}` | {} | {:.2} | {:.2} | {:+.3} | {:.3} | {:.1} | {} |",
+            case.name,
+            case.samples_per_class,
+            case.mean_a_ns,
+            case.mean_b_ns,
+            case.t_statistic,
+            case.abs_t,
+            case.threshold,
+            status
+        );
+    }
+    println!();
+    println!(
+        "*Note on `ml_dsa_87_verify_mismatch`: ML-DSA-87 verification processes strictly public \
+         inputs (`pk`, `msg`, `ctx`, `sig`). Per NIST FIPS 204 Algorithm 8 (`Verify_internal`), \
+         corrupting the trailing hint-vector byte (`sig[4626]`) fails `HintBitUnpack` (`h = ⊥`) \
+         before NTT/SHAKE256, confirming this Welch detector identifies real execution-time \
+         divergence without indicating any secret-key leakage."
+    );
+    println!();
+    println!("## Methodology");
+    println!("{}", report.methodology);
+    println!();
+    println!("## Honest Assurance Caveat");
+    println!("{}", report.honest_caveat);
+}
+
 #[tokio::main]
 async fn main() -> BenchResult<()> {
+    if std::env::args().any(|a| a == "--timing-audit") {
+        run_timing_audit_cli();
+        return Ok(());
+    }
+
     let chain_id = Network::Testnet.chain_id();
 
     let mut telemetry = ProcessTelemetry::initialize()?;

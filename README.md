@@ -8,6 +8,7 @@
 [![Release](https://github.com/elias-b33/Project-Eleva/actions/workflows/release.yml/badge.svg)](https://github.com/elias-b33/Project-Eleva/actions/workflows/release.yml)
 [![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1-orange.svg)](rust-toolchain.toml)
 [![NIST FIPS 204](https://img.shields.io/badge/Signatures-ML--DSA--87%20(FIPS%20204)-00d4ff.svg)](PROTOCOL.md)
+[![NIST FIPS 203](https://img.shields.io/badge/P2P%20KEM-ML--KEM--1024%20(FIPS%20203)-8b5cf6.svg)](docs/AUDIT_PACKAGE.md)
 [![NIST FIPS 205](https://img.shields.io/badge/Agility-SLH--DSA%20(FIPS%20205)-10b981.svg)](PROTOCOL.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
@@ -31,8 +32,11 @@ Legacy Layer 1 blockchains (Bitcoin, Ethereum, Solana) depend on elliptic-curve 
 
 **Project Eleva** starts clean at Genesis with finalized NIST post-quantum standards:
 
-- **Primary Signatures**: **ML-DSA-87 (NIST FIPS 204, Security Category 5)** via pure-Rust `fips204 0.5.0`, cross-verified byte-for-byte against RustCrypto `ml-dsa 0.1.2` with FIPS 204 domain-separated contexts (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`, `ELEVA-VOTE-v1:`).
-- **Native Hybrid Quantum Vaults (`ML-DSA-87 + SLH-DSA`)**: Dual-assumption on-chain vaults requiring **both** a lattice signature (`ML-DSA-87`) AND a hash-based signature (`SLH-DSA-SHA2-256s`) plus optional block-height timelocks — verified in **`0.90 ms`** (`37,240 B` dual-signed wire payload). Even if lattice cryptography were ever broken, vault funds remain protected by hash-based signatures.
+- **Primary Signatures**: **ML-DSA-87 (NIST FIPS 204, Security Category 5)** via pure-Rust `fips204 0.5.0`, **3-way cross-verified** byte-for-byte against RustCrypto `ml-dsa 0.1.2` AND Cryspen's Hax/F*-extracted **`libcrux-ml-dsa 0.0.12`** with FIPS 204 domain-separated contexts (`ELEVA-TX-v1:`, `ELEVA-BLK-v1:`, `ELEVA-VOTE-v1:`, `ELEVA-PQ-NET-v1:`).
+- **Native Hybrid Quantum Vaults (`ML-DSA-87 + SLH-DSA`)**: Dual-assumption on-chain vaults requiring **both** a lattice signature (`ML-DSA-87`) AND a hash-based signature (`SLH-DSA-SHA2-256s`) plus optional block-height timelocks — verified in **`0.90 ms`** (`37,240 B` dual-signed wire payload), including **2-device air-gapped cold co-signing**. Even if lattice cryptography were ever broken, vault funds remain protected by hash-based signatures.
+- **Hybrid Post-Quantum P2P Tunnel (`ML-KEM-1024 + X25519 + ML-DSA-87`)**: Peers negotiate mutually authenticated **NIST FIPS 203 `ML-KEM-1024`** (2-way verified against RustCrypto `ml-kem 0.3.4`) + ephemeral `X25519` + `ML-DSA-87` + `HKDF-SHA384` + `AES-256-GCM` sessions over `/eleva/v1/pq/1.0.0` with monotonic anti-replay sequencing and automatic strike-based peer banning (honestly disclosing that outer TCP/QUIC headers remain classical until upstream `libp2p` PQ Noise ships).
+- **Air-Gapped Cold-Signing & Watch-Only Custody**: Hardware-ready `ExternalSigner` trait, Watch-Only account export, offline JSON/ECBE signing packages with visual **`XXXX-XXXX` SAS fingerprints** and anti-deception hot-host verification in both `eleva-cli airgap-*` and the Tauri v2 Desktop Wallet **Air-Gap Signer** tab.
+- **Side-Channel Hardening & External Audit Readiness**: `subtle 2.6.1` constant-time helpers, **Dudect-style Welch's t-test** timing harness (`eleva-bench --timing-audit`, all 4 secret-dependent ops `|t| < 1.70`), and complete auditor dossier in [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md).
 - **Anti-Rugpull Protocol-Enforced Vesting**: Consensus-enforced cliff + pure-integer linear vesting schedules (`VestingSchedule`) committed into `state_root` — unvested founder/treasury coins are mathematically unspendable before schedule height.
 - **Proof-of-Stake Staking, Slashing, Epoch Rotation & Crash-Safe BFT WAL**: On-chain validator staking, delegation, unbonding periods, automatic 20% equivocation slashing & jailing bridged directly from Tendermint `EquivocationEvidence` (slashing burned to `total_burned` with exact supply conservation), dynamic epoch validator rotation (`--epoch-length`), durable `BLOCK_QCS` persistence across restarts, and fsynced SHA-384-authenticated `bft.wal` preventing post-crash double-signing.
 - **1-Click Public Testnet Deployment Pack**: Ready-to-deploy [deploy/](deploy/PUBLIC_TESTNET_GUIDE.md) stack with Caddy automatic HTTPS/WSS edge proxy, hardened 4-node Docker Compose testnet, and free Vercel deployment config (`apps/explorer/vercel.json`).
@@ -106,6 +110,7 @@ Generates 2 independent ML-DSA-87 wallets, transfers `ELV`, verifies signatures,
 ```bash
 cargo run --release --bin eleva-cli -- demo-m2
 cargo run --release --bin eleva-cli -- demo-vault
+cargo run --release --bin eleva-cli -- airgap-demo
 ```
 
 ### 2. Run the Live Devnet Node + Dark Block Explorer
@@ -131,9 +136,10 @@ cd apps/wallet && npm ci && npm run tauri dev
 ### 5. Run the Full Verification & Benchmark Suites
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                                      # 98 zero-mock tests (ML-DSA-87, SLH-DSA, Hybrid Vaults, Vesting, PoS Slashing, BFT WAL/QCs/Epoch Rotation, Snapshots, Kademlia+Banning, RPC, proptest & 6,400+ fuzz mutations)
-cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 9 Tauri Rust vault isolation & auto-lock tests (107 total Rust tests)
+cargo test --workspace                                      # 113 zero-mock tests (3-way ML-DSA-87, 2-way ML-KEM-1024, SLH-DSA, Hybrid PQ P2P, Air-Gap Cold Signing, Vaults, Vesting, PoS/WAL/QCs, Snapshots, Kademlia+Banning, proptest & 6,400+ fuzz mutations)
+cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml # 12 Tauri Rust vault isolation, auto-lock & air-gap tests (125 total Rust tests)
 cargo run --release --bin eleva-bench                       # Live 8-metric hardware benchmark suite
+cargo run --release --bin eleva-bench -- --timing-audit     # Release-mode Dudect Welch's t-test timing side-channel suite
 ```
 
 ### 6. Deploy a Public Experimental Testnet + Live Explorer URL
@@ -147,5 +153,6 @@ See [deploy/PUBLIC_TESTNET_GUIDE.md](deploy/PUBLIC_TESTNET_GUIDE.md) for the 5-m
 - [PROTOCOL.md](PROTOCOL.md) — Formal ECBE binary encoding, SHA-384 tagged hashing, FIPS 204/205 contexts, STF & Tendermint BFT spec
 - [THREAT_MODEL.md](THREAT_MODEL.md) — 13-category formal threat model separating Implemented vs. Proposed security controls
 - [SECURITY.md](SECURITY.md) — Honest security posture, cryptographic audit inventory & key-hygiene invariants
+- [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md) — External auditor dossier: 3-way/2-way differential verification, TB-1..TB-4 trust boundaries, `T1`–`T13` threat-to-test matrix & pre-mainnet audit checklist
 - [PROGRESS.md](PROGRESS.md) — Living milestone tracker, test verification matrix & complete measured benchmark tables
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution standards & pre-PR verification checklist

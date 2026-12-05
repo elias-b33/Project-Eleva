@@ -17,7 +17,8 @@ use aes_gcm::aead::{Aead, Key, KeyInit, Payload, consts::U12};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Version};
 use eleva_core::{
-    CanonicalCodec, MAX_MEMO_BYTES, Transaction, UnsignedTransaction, format_elv, parse_elv,
+    CanonicalCodec, MAX_MEMO_BYTES, SignedBroadcastPackage, Transaction, UnsignedSigningPackage,
+    UnsignedTransaction, WatchOnlyAccount, format_elv, parse_elv,
 };
 use eleva_crypto::{
     Address, CryptoError, EncryptedKeystore, HdWallet, KeyPair, KdfParams, ML_DSA_87_PK_LEN,
@@ -219,6 +220,27 @@ pub struct SubmitTransferResult {
     pub amount_elv: String,
     pub fee_elv: String,
     pub nonce: u64,
+}
+
+/// Result returned after verifying a `SignedBroadcastPackage` inside Rust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedAirGapSummary {
+    pub tx_id: String,
+    pub network: Network,
+    pub chain_id: u64,
+    pub sender: String,
+    pub recipient: String,
+    pub amount_elv: String,
+    pub amount_atomic: u64,
+    pub fee_elv: String,
+    pub fee_atomic: u64,
+    pub nonce: u64,
+    pub memo: String,
+    pub algorithm: String,
+    pub sas_fingerprint: String,
+    pub encoded_bytes: usize,
+    pub cross_checked_unsigned: bool,
+    pub raw_tx_hex: String,
 }
 
 /// Combined live node health + account balance/history state for the active account.
@@ -1038,6 +1060,203 @@ impl WalletManager {
 
         Ok((tx, raw_hex, rpc_url, sender_bech32m, canonical_recipient))
     }
+
+    /// Returns the configured active `(Network, rpc_url)` without requiring an unlocked vault.
+    pub fn rpc_context(&self) -> Result<(Network, String), VaultError> {
+        let guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        Ok((guard.network, guard.rpc_url.clone()))
+    }
+
+    /// Exports a public [`WatchOnlyAccount`] JSON structure (with SHA-384 integrity checksum
+    /// and zero secret material) for the specified unlocked account index.
+    pub fn export_watch_only_account(
+        &self,
+        account_index: u32,
+    ) -> Result<WatchOnlyAccount, VaultError> {
+        let now = Instant::now();
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
+        let network = guard.network;
+        let vault = guard.unlocked.as_ref().ok_or(VaultError::Locked)?;
+        let acct = vault
+            .accounts
+            .get(account_index as usize)
+            .ok_or(VaultError::InvalidAccountIndex(account_index))?;
+
+        let watch = WatchOnlyAccount::from_public_key(
+            acct.keypair.public_key(),
+            network,
+            acct.label.clone(),
+        )?;
+        watch.verify()?;
+        guard.last_activity = Some(Instant::now());
+        Ok(watch)
+    }
+
+    /// Prepares an unsigned air-gap signing package (`ELEVA-OFFLINE-TX-v1`) with visual SAS
+    /// fingerprint. Works WITHOUT an unlocked private key so online watch-only hosts can
+    /// build unsigned transactions safely.
+    pub fn prepare_unsigned_airgap_tx(
+        &self,
+        from_address: &str,
+        to_address: &str,
+        amount_elv: &str,
+        fee_elv: &str,
+        nonce: u64,
+        memo: &str,
+    ) -> Result<UnsignedSigningPackage, VaultError> {
+        let (sender_net, sender_addr) = Address::from_bech32m(from_address.trim())
+            .map_err(|e| VaultError::InvalidTransfer(format!("invalid sender address: {e}")))?;
+        validate_active_network(sender_net)?;
+
+        let (recipient_net, recipient_addr) = Address::from_bech32m(to_address.trim())
+            .map_err(|e| VaultError::InvalidTransfer(format!("invalid recipient address: {e}")))?;
+        validate_active_network(recipient_net)?;
+
+        if sender_net != recipient_net {
+            return Err(VaultError::NetworkMismatch(format!(
+                "sender belongs to {:?} ({}1...) while recipient belongs to {:?} ({}1...)",
+                sender_net,
+                sender_net.hrp_str(),
+                recipient_net,
+                recipient_net.hrp_str()
+            )));
+        }
+        if sender_addr.is_zero() || recipient_addr.is_zero() {
+            return Err(VaultError::InvalidTransfer(
+                "zero address is not permitted in air-gap transfers".into(),
+            ));
+        }
+
+        let amount_atomic = parse_elv(amount_elv)
+            .map_err(|e| VaultError::InvalidTransfer(format!("invalid amount: {e}")))?;
+        if amount_atomic == 0 {
+            return Err(VaultError::InvalidTransfer(
+                "transfer amount must be greater than 0 ELV".into(),
+            ));
+        }
+        let fee_atomic = parse_elv(fee_elv)
+            .map_err(|e| VaultError::InvalidTransfer(format!("invalid fee: {e}")))?;
+
+        let memo_bytes = memo.as_bytes().to_vec();
+        if memo_bytes.len() > MAX_MEMO_BYTES {
+            return Err(VaultError::InvalidTransfer(format!(
+                "memo is {} bytes; maximum allowed is {MAX_MEMO_BYTES} bytes",
+                memo_bytes.len()
+            )));
+        }
+
+        let alg = sender_addr.algorithm()?;
+        let unsigned = UnsignedTransaction::new_transfer(
+            sender_net.chain_id(),
+            sender_addr,
+            recipient_addr,
+            amount_atomic,
+            fee_atomic,
+            nonce,
+            memo_bytes,
+            alg,
+        )?;
+
+        let pkg = UnsignedSigningPackage::from_unsigned_tx(&unsigned, sender_net)?;
+        pkg.verify_and_extract()?;
+        Ok(pkg)
+    }
+
+    /// Parses and runs full anti-deception verification on an unsigned air-gap package JSON
+    /// inside Rust before displaying it to the user for offline signing approval.
+    pub fn inspect_unsigned_airgap_package(
+        &self,
+        package_json: &str,
+    ) -> Result<UnsignedSigningPackage, VaultError> {
+        let pkg: UnsignedSigningPackage = serde_json::from_str(package_json.trim())
+            .map_err(|e| VaultError::InvalidTransfer(format!("invalid unsigned package JSON: {e}")))?;
+        validate_active_network(pkg.network)?;
+        pkg.verify_and_extract()?;
+        Ok(pkg)
+    }
+
+    /// Strictly verifies anti-deception checksum & ECBE payload, then signs an unsigned air-gap
+    /// package offline inside Rust memory using the unlocked account's ML-DSA-87 `ExternalSigner`.
+    pub fn sign_airgap_package_offline(
+        &self,
+        package_json: &str,
+        account_index: u32,
+    ) -> Result<SignedBroadcastPackage, VaultError> {
+        let unsigned_pkg = self.inspect_unsigned_airgap_package(package_json)?;
+
+        let now = Instant::now();
+        let mut guard = self.state.lock().map_err(|_| VaultError::LockPoisoned)?;
+        guard.enforce_idle_timeout_at(now);
+        let active_network = guard.network;
+        let vault = guard.unlocked.as_ref().ok_or(VaultError::Locked)?;
+        let acct = vault
+            .accounts
+            .get(account_index as usize)
+            .ok_or(VaultError::InvalidAccountIndex(account_index))?;
+
+        if unsigned_pkg.network != active_network {
+            return Err(VaultError::NetworkMismatch(format!(
+                "unsigned package targets {:?} ({}1...) but wallet is configured for {:?} ({}1...)",
+                unsigned_pkg.network,
+                unsigned_pkg.network.hrp_str(),
+                active_network,
+                active_network.hrp_str()
+            )));
+        }
+
+        let signed_pkg = SignedBroadcastPackage::sign_offline(&unsigned_pkg, &acct.keypair)?;
+        signed_pkg.verify_and_extract(Some(&unsigned_pkg))?;
+        guard.last_activity = Some(Instant::now());
+        Ok(signed_pkg)
+    }
+
+    /// Strictly verifies a signed air-gap broadcast package (`ELEVA-SIGNED-TX-v1`), optionally
+    /// cross-checking against the originating unsigned package to defeat package-swap attacks.
+    /// Works without requiring an unlocked vault.
+    pub fn verify_signed_airgap_package(
+        &self,
+        signed_json: &str,
+        unsigned_json_opt: Option<&str>,
+    ) -> Result<VerifiedAirGapSummary, VaultError> {
+        let signed_pkg: SignedBroadcastPackage = serde_json::from_str(signed_json.trim())
+            .map_err(|e| VaultError::InvalidTransfer(format!("invalid signed package JSON: {e}")))?;
+        validate_active_network(signed_pkg.network)?;
+
+        let expected_unsigned = match unsigned_json_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let pkg: UnsignedSigningPackage = serde_json::from_str(raw).map_err(|e| {
+                    VaultError::InvalidTransfer(format!("invalid unsigned package JSON: {e}"))
+                })?;
+                Some(pkg)
+            }
+            None => None,
+        };
+
+        let tx = signed_pkg.verify_and_extract(expected_unsigned.as_ref())?;
+        let encoded_bytes = tx.encoded_size()?;
+        let sender = tx.unsigned.sender.to_bech32m(signed_pkg.network)?;
+        let recipient = tx.unsigned.recipient.to_bech32m(signed_pkg.network)?;
+
+        Ok(VerifiedAirGapSummary {
+            tx_id: signed_pkg.tx_id,
+            network: signed_pkg.network,
+            chain_id: signed_pkg.chain_id,
+            sender,
+            recipient,
+            amount_elv: format_elv(tx.unsigned.amount),
+            amount_atomic: tx.unsigned.amount,
+            fee_elv: format_elv(tx.unsigned.fee),
+            fee_atomic: tx.unsigned.fee,
+            nonce: tx.unsigned.nonce,
+            memo: String::from_utf8_lossy(&tx.unsigned.memo).into_owned(),
+            algorithm: tx.unsigned.sig_alg.name().to_string(),
+            sas_fingerprint: signed_pkg.sas_fingerprint,
+            encoded_bytes,
+            cross_checked_unsigned: expected_unsigned.is_some(),
+            raw_tx_hex: signed_pkg.signed_ecbe_hex,
+        })
+    }
 }
 
 /// Parses a network label from IPC (`"Devnet"` / `"Testnet"`), rejecting reserved Mainnet.
@@ -1763,5 +1982,191 @@ mod tests {
             mgr.sign_transfer(0, &accounts[1].address_bech32m, "1", "0.0001", 1, ""),
             Err(VaultError::Locked)
         ));
+    }
+
+    #[test]
+    fn airgap_watch_only_export_contains_zero_secrets_and_verifies() {
+        let dir = TempDir::new().expect("dir");
+        let mgr = test_manager(&dir);
+
+        let created = mgr
+            .create_wallet("airgap-watch-pw!", Network::Devnet, Some("Cold Primary".into()))
+            .expect("create");
+        let mnemonic_frag: String = created
+            .mnemonic_once
+            .split_whitespace()
+            .take(4)
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let watch = mgr.export_watch_only_account(0).expect("export watch-only");
+        assert_eq!(watch.format, "ELEVA-WATCH-ONLY-v1");
+        assert_eq!(watch.address_bech32m, created.accounts[0].address_bech32m);
+        assert_eq!(watch.label, "Cold Primary");
+
+        let (addr, pk) = watch.verify().expect("verify watch-only");
+        assert_eq!(addr.to_bech32m(Network::Devnet).expect("bech32m"), watch.address_bech32m);
+        assert_eq!(pk.as_bytes().len(), ML_DSA_87_PK_LEN);
+
+        let watch_json = watch.to_json_pretty().expect("json");
+        assert!(!watch_json.contains(&mnemonic_frag));
+        assert!(!watch_json.contains("secret"));
+        assert!(!watch_json.contains("private"));
+        assert!(!watch_json.contains("mnemonic"));
+
+        // Exporting watch-only from a locked vault must fail cleanly.
+        mgr.lock_wallet().expect("lock");
+        assert!(matches!(
+            mgr.export_watch_only_account(0),
+            Err(VaultError::Locked)
+        ));
+    }
+
+    #[test]
+    fn airgap_prepare_offline_sign_verify_roundtrip_and_works_locked() {
+        let dir = TempDir::new().expect("dir");
+        let mgr = test_manager(&dir);
+
+        mgr.create_wallet("airgap-sign-pw!", Network::Devnet, Some("Cold Vault".into()))
+            .expect("create");
+        let accounts = mgr.add_account(Some("Recipient".into())).expect("add acct");
+
+        // Lock vault: online watch-only preparation MUST still work without unlocked keys!
+        mgr.lock_wallet().expect("lock");
+        let unsigned_pkg = mgr
+            .prepare_unsigned_airgap_tx(
+                &accounts[0].address_bech32m,
+                &accounts[1].address_bech32m,
+                "42.25",
+                "0.00010000",
+                3,
+                "cold-signed disbursement",
+            )
+            .expect("prepare_unsigned_airgap_tx while locked");
+        assert_eq!(unsigned_pkg.amount_elv, "42.25000000 ELV");
+        assert_eq!(unsigned_pkg.fee_elv, "0.00010000 ELV");
+        assert_eq!(unsigned_pkg.nonce, 3);
+        assert_eq!(unsigned_pkg.sas_fingerprint.len(), 9);
+
+        let unsigned_json = unsigned_pkg.to_json_pretty().expect("unsigned json");
+
+        // Signing while locked MUST fail closed.
+        assert!(matches!(
+            mgr.sign_airgap_package_offline(&unsigned_json, 0),
+            Err(VaultError::Locked)
+        ));
+
+        // Unlock cold vault and sign offline inside Rust memory.
+        mgr.unlock_wallet("airgap-sign-pw!").expect("unlock");
+        let signed_pkg = mgr
+            .sign_airgap_package_offline(&unsigned_json, 0)
+            .expect("sign_airgap_package_offline");
+        assert_eq!(signed_pkg.sas_fingerprint, unsigned_pkg.sas_fingerprint);
+        let signed_json = signed_pkg.to_json_pretty().expect("signed json");
+
+        // Lock again and verify signed package works on a watch-only locked host.
+        mgr.lock_wallet().expect("re-lock");
+        let summary = mgr
+            .verify_signed_airgap_package(&signed_json, Some(&unsigned_json))
+            .expect("verify_signed_airgap_package");
+        assert_eq!(summary.tx_id, signed_pkg.tx_id);
+        assert_eq!(summary.sender, accounts[0].address_bech32m);
+        assert_eq!(summary.recipient, accounts[1].address_bech32m);
+        assert_eq!(summary.amount_elv, "42.25000000 ELV");
+        assert_eq!(summary.fee_elv, "0.00010000 ELV");
+        assert_eq!(summary.sas_fingerprint, unsigned_pkg.sas_fingerprint);
+        assert!(summary.cross_checked_unsigned);
+
+        // Decoded raw_tx_hex must pass full stateless ML-DSA-87 verification.
+        let decoded = Transaction::decode_canonical(&hex::decode(&summary.raw_tx_hex).expect("hex"))
+            .expect("decode canonical tx");
+        decoded
+            .verify_stateless(Network::Devnet.chain_id(), DEFAULT_MIN_TX_FEE)
+            .expect("stateless verify");
+    }
+
+    #[test]
+    fn airgap_rejects_deception_tampering_and_package_swap() {
+        let dir = TempDir::new().expect("dir");
+        let mgr = test_manager(&dir);
+
+        mgr.create_wallet("airgap-tamper-pw!", Network::Devnet, None)
+            .expect("create");
+        mgr.add_account(Some("Bob".into())).expect("bob");
+        let accounts = mgr.add_account(Some("Attacker".into())).expect("attacker");
+
+        let honest = mgr
+            .prepare_unsigned_airgap_tx(
+                &accounts[0].address_bech32m,
+                &accounts[1].address_bech32m,
+                "1.0",
+                "0.0001",
+                0,
+                "Pay Bob",
+            )
+            .expect("honest pkg");
+        let evil = mgr
+            .prepare_unsigned_airgap_tx(
+                &accounts[0].address_bech32m,
+                &accounts[2].address_bech32m,
+                "50000.0",
+                "0.0001",
+                0,
+                "Drain funds",
+            )
+            .expect("evil pkg");
+
+        // 1. Naive display tampering (checksum invalid) must be rejected before signing.
+        let mut tampered = honest.clone();
+        tampered.amount_elv = "0.01000000 ELV".into();
+        let tampered_json = tampered.to_json_pretty().expect("json");
+        assert!(mgr.inspect_unsigned_airgap_package(&tampered_json).is_err());
+        assert!(mgr.sign_airgap_package_offline(&tampered_json, 0).is_err());
+
+        // 2. Compromised hot host display deception WITH forged valid SHA-384 envelope checksum!
+        let mut forged = honest.clone();
+        forged.unsigned_ecbe_hex = evil.unsigned_ecbe_hex.clone();
+        forged.signing_digest_sha384 = evil.signing_digest_sha384.clone();
+        forged.sas_fingerprint = evil.sas_fingerprint.clone();
+        let mut enc = eleva_core::Encoder::with_capacity(512);
+        for f in [
+            forged.format.as_bytes(),
+            b"Devnet",
+            &forged.chain_id.to_le_bytes(),
+            forged.sender_bech32m.as_bytes(),
+            forged.recipient_bech32m.as_bytes(),
+            &forged.amount_atomic.to_le_bytes(),
+            forged.amount_elv.as_bytes(),
+            &forged.fee_atomic.to_le_bytes(),
+            forged.fee_elv.as_bytes(),
+            &forged.nonce.to_le_bytes(),
+            forged.memo_utf8_lossy.as_bytes(),
+            &[forged.algorithm.to_u8()],
+            forged.unsigned_ecbe_hex.as_bytes(),
+            forged.signing_digest_sha384.as_bytes(),
+            forged.sas_fingerprint.as_bytes(),
+        ] {
+            enc.write_bytes(f).expect("encode");
+        }
+        forged.envelope_checksum_sha384 =
+            eleva_crypto::tagged_hash("OFFLINE_TX_ENVELOPE", enc.as_bytes()).to_hex();
+        let forged_json = forged.to_json_pretty().expect("forged json");
+
+        let deception_err = mgr
+            .sign_airgap_package_offline(&forged_json, 0)
+            .expect_err("forged display deception MUST be rejected");
+        assert!(deception_err.to_string().contains("display deception"));
+
+        // 3. Package swap: sign evil, try to verify against honest unsigned package -> rejected!
+        let evil_signed = mgr
+            .sign_airgap_package_offline(&evil.to_json_pretty().expect("evil json"), 0)
+            .expect("sign evil");
+        let swap_err = mgr
+            .verify_signed_airgap_package(
+                &evil_signed.to_json_pretty().expect("signed evil json"),
+                Some(&honest.to_json_pretty().expect("honest json")),
+            )
+            .expect_err("swapped package MUST be rejected");
+        assert!(swap_err.to_string().contains("package swap"));
     }
 }

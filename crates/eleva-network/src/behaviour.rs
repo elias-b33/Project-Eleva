@@ -1,7 +1,9 @@
 //! Composite `libp2p` [`NetworkBehaviour`] for Project Eleva nodes.
 
 use crate::error::NetworkError;
-use crate::protocol::{ElevaSyncCodec, MAX_GOSSIP_MESSAGE_BYTES, SYNC_PROTOCOL};
+use crate::protocol::{
+    ElevaPqCodec, ElevaSyncCodec, MAX_GOSSIP_MESSAGE_BYTES, PQ_TRANSPORT_PROTOCOL, SYNC_PROTOCOL,
+};
 use eleva_crypto::raw_sha384;
 use libp2p::allow_block_list;
 use libp2p::gossipsub;
@@ -19,7 +21,7 @@ mod derive_behaviour {
     // Scoping the allow to this minimal submodule keeps all handwritten code fully linted.
     #![allow(unreachable_code)]
 
-    use crate::protocol::ElevaSyncCodec;
+    use crate::protocol::{ElevaPqCodec, ElevaSyncCodec};
     use libp2p::allow_block_list;
     use libp2p::gossipsub;
     use libp2p::identify;
@@ -29,12 +31,14 @@ mod derive_behaviour {
     use libp2p::swarm::NetworkBehaviour;
 
     /// Composite libp2p network behaviour combining Gossipsub dissemination,
-    /// canonical ECBE block/status sync, peer identification, keep-alive pings,
-    /// Kademlia DHT peer discovery, and connection-layer peer blocking.
+    /// canonical ECBE block/status sync, hybrid post-quantum encrypted transport,
+    /// peer identification, keep-alive pings, Kademlia DHT peer discovery, and
+    /// connection-layer peer blocking.
     #[derive(NetworkBehaviour)]
     pub struct ElevaBehaviour {
         pub gossipsub: gossipsub::Behaviour,
         pub sync: request_response::Behaviour<ElevaSyncCodec>,
+        pub pq_transport: request_response::Behaviour<ElevaPqCodec>,
         pub identify: identify::Behaviour,
         pub ping: ping::Behaviour,
         pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
@@ -79,6 +83,17 @@ impl ElevaBehaviour {
                 .with_max_concurrent_streams(32),
         );
 
+        let pq_transport = request_response::Behaviour::with_codec(
+            ElevaPqCodec,
+            [(
+                StreamProtocol::new(PQ_TRANSPORT_PROTOCOL),
+                ProtocolSupport::Full,
+            )],
+            request_response::Config::default()
+                .with_request_timeout(Duration::from_secs(30))
+                .with_max_concurrent_streams(32),
+        );
+
         let identify_config = identify::Config::new(
             format!("/eleva/v1/chain/{chain_id:016x}"),
             keypair.public(),
@@ -103,6 +118,7 @@ impl ElevaBehaviour {
         Ok(Self {
             gossipsub,
             sync,
+            pq_transport,
             identify,
             ping,
             kademlia,
