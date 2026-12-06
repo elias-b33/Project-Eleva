@@ -1,5 +1,5 @@
 use crate::codec::{CanonicalCodec, Decoder, Encoder};
-use crate::constants::{MAX_MEMO_BYTES, MAX_TX_BYTES, PROTOCOL_VERSION_V1};
+use crate::constants::{MAX_MEMO_BYTES, PROTOCOL_VERSION_V1, max_tx_bytes_for};
 use crate::error::CoreError;
 use eleva_crypto::{
     ADDRESS_RAW_LEN, Address, Hash384, KeyPair, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN, PublicKey,
@@ -194,8 +194,25 @@ impl Transaction {
     }
 
     /// Performs all stateless validation checks in cheapest-first order (DoS mitigation):
-    /// version -> chain_id -> size bounds -> amount/fee/overflow -> pubkey-to-address binding -> ML-DSA-87 verify.
+    /// version -> chain_id -> size bounds -> amount/fee/overflow -> pubkey-to-address binding -> signature verify.
+    ///
+    /// The size bound depends on the signature algorithm (see [`max_tx_bytes_for`]).
+    /// Equivalent to [`Self::precheck_stateless`] followed by [`Self::verify_signature`].
     pub fn verify_stateless(
+        &self,
+        expected_chain_id: u64,
+        min_tx_fee: u64,
+    ) -> Result<(), CoreError> {
+        self.precheck_stateless(expected_chain_id, min_tx_fee)?;
+        self.verify_signature()
+    }
+
+    /// All stateless checks except the public-key binding and signature verification: version,
+    /// chain id, memo/size bounds, zero addresses, amount, fee floor and amount+fee overflow.
+    ///
+    /// Cheap enough to run before any stateful check (nonce, balance), so that transactions that
+    /// would be rejected anyway never cost a post-quantum signature verification.
+    pub fn precheck_stateless(
         &self,
         expected_chain_id: u64,
         min_tx_fee: u64,
@@ -240,15 +257,22 @@ impl Transaction {
             .ok_or(CoreError::ArithmeticOverflow)?;
 
         let encoded = self.encode_canonical()?;
-        if encoded.len() > MAX_TX_BYTES {
+        let max_tx_bytes = max_tx_bytes_for(u.sig_alg);
+        if encoded.len() > max_tx_bytes {
             return Err(CoreError::SizeLimitExceeded {
                 field: "tx",
                 actual: encoded.len(),
-                max: MAX_TX_BYTES,
+                max: max_tx_bytes,
             });
         }
+        Ok(())
+    }
 
-        // Validate public key & verify it derives the claimed sender address BEFORE ML-DSA-87 verify.
+    /// Verifies that `sender_pubkey` derives the sender address and that `signature` is a valid
+    /// signature over the canonical signing bytes (the expensive part of stateless validation).
+    pub fn verify_signature(&self) -> Result<(), CoreError> {
+        let u = &self.unsigned;
+        // Validate public key & verify it derives the claimed sender address BEFORE signature verify.
         let pk = PublicKey::from_bytes(u.sig_alg, self.sender_pubkey.clone())?;
         if Address::from_public_key(&pk) != u.sender {
             return Err(CoreError::SenderAddressMismatch);
@@ -278,11 +302,12 @@ impl CanonicalCodec for Transaction {
         let sender_pubkey = dec.read_bytes("tx.sender_pubkey", expected_pk)?;
         let signature = dec.read_bytes("tx.signature", expected_sig)?;
         let consumed = start_rem.saturating_sub(dec.remaining());
-        if consumed > MAX_TX_BYTES {
+        let max_tx_bytes = max_tx_bytes_for(unsigned.sig_alg);
+        if consumed > max_tx_bytes {
             return Err(CoreError::SizeLimitExceeded {
                 field: "tx",
                 actual: consumed,
-                max: MAX_TX_BYTES,
+                max: max_tx_bytes,
             });
         }
         Ok(Self {

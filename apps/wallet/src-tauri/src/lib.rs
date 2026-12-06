@@ -1,15 +1,23 @@
 //! Project Eleva (`ELV`) — Tauri v2 Desktop Wallet Rust Backend.
 //!
-//! All secret material (BIP-39 mnemonic, HKDF-SHA384 master seed, ML-DSA-87 private keys,
-//! Argon2id + AES-256-GCM encryption, and FIPS 204 transaction signing) remains strictly
-//! isolated inside this Rust process and is never exposed to the WebView.
+//! Private keys, the HKDF-SHA384 master seed, Argon2id + AES-256-GCM vault encryption and
+//! FIPS 204 transaction signing stay inside this Rust process; no command returns private key
+//! bytes or the seed to the WebView.
+//!
+//! The 24-word recovery phrase is the exception: it crosses the WebView boundary once when
+//! `create_wallet` returns it for the user to write down, and again whenever the user types it
+//! into the recovery form (`recover_wallet`). A compromised WebView at those moments sees it.
+//!
+//! Transfers are signed only from a backend-held preview (`preview_transfer` returns a
+//! single-use `preview_id`; `sign_and_send_transfer` accepts nothing else), and exporting a
+//! key backup requires the vault password again.
 
 pub mod rpc;
 pub mod vault;
 
 use crate::rpc::{ElevaRpcClient, RpcFaucetResponse};
 use crate::vault::{
-    AccountStateResponse, CreateWalletResponse, EncryptedBackupResponse, PublicAccountInfo,
+    AccountStateResponse, AirGapSigningPreview, CreateWalletResponse, EncryptedBackupResponse, PublicAccountInfo,
     SubmitTransferResult, TransferConfirmationPreview, VAULT_FILENAME, VerifiedAirGapSummary,
     WalletManager, WalletStatus, parse_wallet_network,
 };
@@ -128,12 +136,16 @@ fn set_network(
 async fn export_encrypted_backup(
     state: State<'_, AppState>,
     account_index: u32,
+    vault_password: String,
     backup_password: String,
 ) -> Result<EncryptedBackupResponse, String> {
     let wallet = Arc::clone(&state.wallet);
+    let vault_pw = Zeroizing::new(vault_password);
     let pw = Zeroizing::new(backup_password);
 
-    tokio::task::spawn_blocking(move || wallet.export_encrypted_backup(account_index, &pw))
+    tokio::task::spawn_blocking(move || {
+        wallet.export_encrypted_backup(account_index, &vault_pw, &pw)
+    })
         .await
         .map_err(|e| format!("wallet worker failed: {e}"))?
         .map_err(|e| e.to_string())
@@ -173,24 +185,11 @@ async fn preview_transfer(
 #[tauri::command]
 async fn sign_and_send_transfer(
     state: State<'_, AppState>,
-    account_index: u32,
-    recipient_bech32m: String,
-    amount_elv: String,
-    fee_elv: String,
-    nonce: u64,
-    memo: String,
+    preview_id: String,
 ) -> Result<SubmitTransferResult, String> {
     let wallet = Arc::clone(&state.wallet);
-    let (tx, raw_hex, rpc_url, sender, recipient) = tokio::task::spawn_blocking(move || {
-        wallet.sign_transfer(
-            account_index,
-            &recipient_bech32m,
-            &amount_elv,
-            &fee_elv,
-            nonce,
-            &memo,
-        )
-    })
+    let (tx, raw_hex, rpc_url, sender, recipient) =
+        tokio::task::spawn_blocking(move || wallet.sign_previewed_transfer(&preview_id))
     .await
     .map_err(|e| format!("signing worker failed: {e}"))?
     .map_err(|e| e.to_string())?;
@@ -330,16 +329,27 @@ fn inspect_unsigned_airgap_package(
         .map_err(|e| e.to_string())
 }
 
+/// Verifies an unsigned air-gap package and stores it as a backend-held signing preview bound
+/// to `account_index`; signing accepts only the returned `preview_id`.
 #[tauri::command]
-async fn sign_airgap_package_offline(
+fn preview_airgap_signature(
     state: State<'_, AppState>,
     package_json: String,
     account_index: u32,
+) -> Result<AirGapSigningPreview, String> {
+    state
+        .wallet
+        .preview_airgap_signature(&package_json, account_index)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sign_airgap_package_offline(
+    state: State<'_, AppState>,
+    preview_id: String,
 ) -> Result<SignedBroadcastPackage, String> {
     let wallet = Arc::clone(&state.wallet);
-    tokio::task::spawn_blocking(move || {
-        wallet.sign_airgap_package_offline(&package_json, account_index)
-    })
+    tokio::task::spawn_blocking(move || wallet.sign_airgap_package_offline(&preview_id))
     .await
     .map_err(|e| format!("offline signing worker failed: {e}"))?
     .map_err(|e| e.to_string())
@@ -431,6 +441,7 @@ pub fn run() {
             export_watch_only_account,
             prepare_unsigned_airgap_tx,
             inspect_unsigned_airgap_package,
+            preview_airgap_signature,
             sign_airgap_package_offline,
             verify_signed_airgap_package,
             broadcast_signed_airgap_package,

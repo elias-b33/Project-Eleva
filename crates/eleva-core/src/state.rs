@@ -235,8 +235,8 @@ impl WorldState {
         expected_chain_id: u64,
         min_tx_fee: u64,
     ) -> Result<u64, CoreError> {
-        // 1. Stateless check verifies chain_id, bounds, fee floor, address binding, and PQ signature.
-        tx.verify_stateless(expected_chain_id, min_tx_fee)?;
+        // 1. Cheap stateless checks: chain_id, bounds, fee floor (no signature verification yet).
+        tx.precheck_stateless(expected_chain_id, min_tx_fee)?;
 
         let u = &tx.unsigned;
         let sender_acct = self.account(&u.sender);
@@ -273,6 +273,10 @@ impl WorldState {
             });
         }
 
+        // 4. Only now, with every cheap stateless and stateful check passed, verify the
+        //    public-key binding and the post-quantum signature (the expensive step).
+        tx.verify_signature()?;
+
         let new_sender_balance = sender_acct
             .balance
             .checked_sub(total_debit)
@@ -282,7 +286,7 @@ impl WorldState {
             .checked_add(1)
             .ok_or(CoreError::ArithmeticOverflow)?;
 
-        // 4. Update sender first, then credit recipient (handles self-transfers cleanly with zero inflation!).
+        // 5. Update sender first, then credit recipient (handles self-transfers cleanly with zero inflation!).
         self.accounts.insert(
             u.sender,
             AccountState {

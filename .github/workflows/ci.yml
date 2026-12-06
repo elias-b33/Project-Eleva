@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: ["main"]
 
+# Every job only reads the repository; no job needs a writable token.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -16,19 +20,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache Cargo registry & build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Clippy (all workspace targets, warnings as errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -62,7 +68,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Linux Tauri system libraries
         run: |
@@ -70,14 +78,14 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: "npm"
           cache-dependency-path: apps/wallet/package-lock.json
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.1
           components: clippy
@@ -100,10 +108,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: "npm"
@@ -121,22 +131,52 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Validate Compose schemas (local & public testnet)
         run: |
           docker compose -f docker/docker-compose.yml config -q
           docker compose -f deploy/docker-compose.public-testnet.yml --env-file deploy/.env.example config -q
 
+  fuzz-smoke:
+    name: Bounded cargo-fuzz smoke run (30 s per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install nightly Rust (libFuzzer + ASan need -Z flags)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+
+      - name: Run each fuzz target for a bounded time
+        run: |
+          for target in fuzz_tx_decode fuzz_block_decode fuzz_consensus_msg fuzz_address_bech32m; do
+            echo "::group::$target"
+            cargo +nightly fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+
   security-audit:
     name: Dependency Security Audit (cargo-audit)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install prebuilt cargo-audit
-        uses: taiki-e/install-action@cargo-audit
+        uses: taiki-e/install-action@b7a2319e83f5b465d6d1696dfbea66a4a3ebbd16 # cargo-audit
 
       - name: Audit root workspace Cargo.lock (0 vulnerabilities required)
         run: cargo audit --file Cargo.lock

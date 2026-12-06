@@ -1,8 +1,14 @@
 # ==============================================================================
 # Project Eleva (ELV) — Reproducible 4-Node Tendermint BFT Docker Testnet
 # ==============================================================================
-# NOTICE: EXPERIMENTAL RESEARCH TESTNET ONLY.
-# - Uses deterministic testnet validator keys & test ELV supply (ZERO real value).
+# NOTICE: EXPERIMENTAL RESEARCH TESTNET ONLY — LOCAL MACHINE USE ONLY.
+# - Uses the LEGACY deterministic testnet validator & faucet keys, which anyone can
+#   derive from public source code, and test ELV supply (ZERO real value). Because
+#   the validators listen on the private Docker bridge (not loopback), every node
+#   passes --insecure-deterministic-keys-on-public-network. P2P ports are NOT
+#   published to the host and RPC is published on 127.0.0.1 only. Never expose
+#   this stack to a network; use deploy/docker-compose.public-testnet.yml (random
+#   keys from `elevad testnet-init`) for anything reachable by others.
 # - Runs 4 Tendermint BFT validators (n = 4, quorum = 3, tolerates f = 1 fault)
 #   authenticated with NIST FIPS 204 ML-DSA-87 Quorum Certificates over libp2p.
 # - NOT production-ready and NOT externally security audited.
@@ -42,6 +48,7 @@ services:
       - "0"
       - --validator-count
       - "4"
+      - --insecure-deterministic-keys-on-public-network
       - --data-dir
       - /data
       - --p2p-listen
@@ -69,6 +76,7 @@ services:
       - "1"
       - --validator-count
       - "4"
+      - --insecure-deterministic-keys-on-public-network
       - --data-dir
       - /data
       - --p2p-listen
@@ -97,6 +105,7 @@ services:
       - "2"
       - --validator-count
       - "4"
+      - --insecure-deterministic-keys-on-public-network
       - --data-dir
       - /data
       - --p2p-listen
@@ -127,6 +136,7 @@ services:
       - "3"
       - --validator-count
       - "4"
+      - --insecure-deterministic-keys-on-public-network
       - --data-dir
       - /data
       - --p2p-listen

@@ -11,7 +11,7 @@
 
 use crate::error::ConsensusError;
 use crate::types::{ConsensusMode, FinalityStatus, SealedBlock};
-use crate::wal::ConsensusWal;
+use crate::wal::{ConsensusWal, SignedVoteMap, WalRecord};
 use eleva_core::{
     Block, CanonicalCodec, ChainConfig, CoreError, Decoder, Encoder, GenesisConfig,
     PROTOCOL_VERSION_V1, Transaction, WorldState, produce_block, validate_and_apply_block,
@@ -27,6 +27,34 @@ use std::path::Path;
 
 /// Hard cap on validator count in wire decoding (anti-DoS bound).
 pub const MAX_VALIDATORS: usize = 128;
+
+/// Default maximum amount (ms) by which a proposed block's timestamp may lead the local clock.
+/// Proposals further in the future are prevoted nil: otherwise one proposer could push the
+/// chain's timestamp arbitrarily far ahead (block timestamps only have to be non-decreasing),
+/// freezing every later proposer's clock-based timestamps at that value.
+pub const DEFAULT_MAX_BLOCK_TIME_DRIFT_MS: u64 = 15_000;
+
+/// Current wall-clock time in Unix milliseconds (0 if the clock is before the epoch).
+fn local_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Proposals and votes for rounds more than this many rounds beyond the local round are ignored
+/// (anti-DoS: a Byzantine validator could otherwise make the engine store and verify messages for
+/// up to `u32::MAX` rounds). Honest validators that are further ahead are caught up with through
+/// round timeouts, the `f + 1` skip-round rule on in-window votes, or `FinalizedBlock` gossip.
+pub const MAX_FUTURE_ROUNDS: u32 = 8;
+
+/// Messages and buffered proposals/votes for rounds more than this many rounds below the local
+/// round are dropped, except for the current locked and valid rounds (anti-DoS memory bound).
+pub const MAX_PAST_ROUNDS_RETAINED: u32 = 16;
+
+/// Maximum number of [`EquivocationEvidence`] entries kept in memory (oldest dropped first).
+/// At most one piece of evidence is recorded per `(validator, height, round, vote_type)`.
+pub const MAX_RETAINED_EQUIVOCATIONS: usize = 256;
 
 /// Domain separation tag for canonical equivocation evidence digests.
 pub const TAG_EQUIVOCATION_EVIDENCE: &str = "EQUIVOCATION_EVIDENCE";
@@ -175,6 +203,15 @@ impl VoteType {
     }
 }
 
+/// Message-type tag prefixed to the bytes a validator signs for a [`Proposal`].
+///
+/// Proposals and votes share the `ELEVA-VOTE-v1` signing context; the explicit tag guarantees a
+/// signature over one message type can never verify as the other, independent of their layouts.
+pub const SIGNED_MSG_TAG_PROPOSAL: &[u8; 15] = b"ELEVA/proposal\0";
+/// Message-type tag prefixed to the bytes a validator signs for a [`Vote`] (see
+/// [`SIGNED_MSG_TAG_PROPOSAL`]); the prevote/precommit distinction is the vote's `vote_type`.
+pub const SIGNED_MSG_TAG_VOTE: &[u8; 15] = b"ELEVA/vote\0\0\0\0\0";
+
 /// ML-DSA-87 signed Tendermint BFT vote (`Prevote` or `Precommit`, for a block hash or `nil`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vote {
@@ -190,7 +227,16 @@ pub struct Vote {
 
 #[allow(clippy::result_large_err)]
 impl Vote {
-    /// Canonical ECBE unsigned vote signing bytes.
+    /// Exact message the validator signs: [`SIGNED_MSG_TAG_VOTE`] followed by
+    /// [`Self::signing_bytes`] (signed under `ELEVA-VOTE-v1:<chain_id_le>`).
+    pub fn signature_payload(&self) -> Vec<u8> {
+        let mut payload = SIGNED_MSG_TAG_VOTE.to_vec();
+        payload.extend_from_slice(&self.signing_bytes());
+        payload
+    }
+
+    /// Canonical ECBE unsigned vote fields (also the wire prefix of an encoded vote). Signatures
+    /// cover [`Self::signature_payload`], which adds the message-type tag.
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut enc = Encoder::with_capacity(112);
         enc.write_u8(PROTOCOL_VERSION_V1);
@@ -232,7 +278,7 @@ impl Vote {
             sig_alg: keypair.algorithm(),
             signature: Vec::new(),
         };
-        let payload = vote.signing_bytes();
+        let payload = vote.signature_payload();
         let ctx = vote_signing_context(chain_id);
         let sig = keypair.sign(&payload, &ctx)?;
         vote.signature = sig.as_bytes().to_vec();
@@ -261,7 +307,7 @@ impl Vote {
             ));
         }
         let sig = Signature::from_bytes(self.sig_alg, self.signature.clone())?;
-        let payload = self.signing_bytes();
+        let payload = self.signature_payload();
         let ctx = vote_signing_context(self.chain_id);
         info.pubkey.verify(&payload, &sig, &ctx)?;
         Ok(info)
@@ -302,9 +348,12 @@ impl CanonicalCodec for Vote {
                 )));
             }
         };
-        let validator = Address::from_raw_bytes(dec.read_fixed::<ADDRESS_RAW_LEN>("vote.validator")?, false)?;
+        let validator =
+            Address::from_raw_bytes(dec.read_fixed::<ADDRESS_RAW_LEN>("vote.validator")?, false)?;
         let sig_alg = SignatureAlgorithm::from_u8(dec.read_u8("vote.sig_alg")?)?;
-        let max_sig = sig_alg.expected_signature_len().unwrap_or(ML_DSA_87_SIG_LEN);
+        let max_sig = sig_alg
+            .expected_signature_len()
+            .unwrap_or(ML_DSA_87_SIG_LEN);
         let signature = dec.read_bytes("vote.signature", max_sig)?;
         Ok(Self {
             chain_id,
@@ -351,21 +400,23 @@ impl QuorumCertificate {
             ));
         }
 
+        // 1. Cheap structural checks and quorum power (no signature verification yet), so an
+        //    invalid or sub-quorum certificate is rejected without any ML-DSA-87 verification.
         let mut seen = BTreeSet::new();
         let mut power: u64 = 0;
-
         for vote in &self.precommits {
             if vote.vote_type != VoteType::Precommit {
                 return Err(ConsensusError::InvalidBftMessage(
                     "QC contains non-Precommit vote".into(),
                 ));
             }
-            if vote.height != self.height
+            if vote.chain_id != expected_chain_id
+                || vote.height != self.height
                 || vote.round != self.round
                 || vote.block_hash != Some(self.block_hash)
             {
                 return Err(ConsensusError::InvalidBftMessage(
-                    "QC vote height/round/hash mismatch".into(),
+                    "QC vote chain/height/round/hash mismatch".into(),
                 ));
             }
             if !seen.insert(vote.validator) {
@@ -373,18 +424,24 @@ impl QuorumCertificate {
                     "QC contains duplicate validator signature".into(),
                 ));
             }
-            let info = vote.verify(validators, expected_chain_id)?;
+            let info = validators
+                .get(&vote.validator)
+                .ok_or(ConsensusError::UnknownValidator(vote.validator))?;
             power = power
                 .checked_add(info.voting_power)
                 .ok_or(CoreError::ArithmeticOverflow)?;
         }
-
         let required = validators.quorum_threshold();
         if power < required {
             return Err(ConsensusError::InsufficientQuorum {
                 actual: power,
                 required,
             });
+        }
+
+        // 2. Signature verification.
+        for vote in &self.precommits {
+            vote.verify(validators, expected_chain_id)?;
         }
         Ok(power)
     }
@@ -550,6 +607,16 @@ pub struct Proposal {
 
 #[allow(clippy::result_large_err)]
 impl Proposal {
+    /// Exact message the proposer signs: [`SIGNED_MSG_TAG_PROPOSAL`] followed by
+    /// [`Self::signing_bytes`] (signed under `ELEVA-VOTE-v1:<chain_id_le>`).
+    pub fn signature_payload(&self) -> Result<Vec<u8>, CoreError> {
+        let mut payload = SIGNED_MSG_TAG_PROPOSAL.to_vec();
+        payload.extend_from_slice(&self.signing_bytes()?);
+        Ok(payload)
+    }
+
+    /// Canonical unsigned proposal fields (committing to the block hash). Signatures cover
+    /// [`Self::signature_payload`], which adds the message-type tag.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, CoreError> {
         let block_hash = self.block.hash()?;
         let mut enc = Encoder::with_capacity(128);
@@ -589,7 +656,7 @@ impl Proposal {
             sig_alg: proposer_kp.algorithm(),
             signature: Vec::new(),
         };
-        let payload = prop.signing_bytes()?;
+        let payload = prop.signature_payload()?;
         let ctx = vote_signing_context(chain_id);
         let sig = proposer_kp.sign(&payload, &ctx)?;
         prop.signature = sig.as_bytes().to_vec();
@@ -644,7 +711,7 @@ impl Proposal {
         }
         self.block.header.verify_proposer_signature()?;
         let sig = Signature::from_bytes(self.sig_alg, self.signature.clone())?;
-        let payload = self.signing_bytes()?;
+        let payload = self.signature_payload()?;
         let ctx = vote_signing_context(self.chain_id);
         expected_proposer.pubkey.verify(&payload, &sig, &ctx)?;
         Ok(self.block.hash()?)
@@ -697,7 +764,9 @@ impl CanonicalCodec for Proposal {
             false,
         )?;
         let sig_alg = SignatureAlgorithm::from_u8(dec.read_u8("proposal.sig_alg")?)?;
-        let max_sig = sig_alg.expected_signature_len().unwrap_or(ML_DSA_87_SIG_LEN);
+        let max_sig = sig_alg
+            .expected_signature_len()
+            .unwrap_or(ML_DSA_87_SIG_LEN);
         let signature = dec.read_bytes("proposal.signature", max_sig)?;
         Ok(Self {
             chain_id,
@@ -733,6 +802,65 @@ impl CanonicalCodec for FinalizedBlock {
     }
 }
 
+/// Loads and decodes the quorum certificate stored with the block at `height`, if any.
+#[allow(clippy::result_large_err)]
+pub fn load_stored_qc<S: LedgerStore>(
+    store: &S,
+    height: u64,
+) -> Result<Option<QuorumCertificate>, ConsensusError> {
+    match store.get_finality_proof(height)? {
+        Some(bytes) => Ok(Some(QuorumCertificate::decode_canonical(&bytes)?)),
+        None => Ok(None),
+    }
+}
+
+/// Loads the finalized block at `height` together with its stored quorum certificate, for
+/// serving block sync from storage. Returns `Ok(None)` if the block or its QC is not stored.
+#[allow(clippy::result_large_err)]
+pub fn load_finalized_block<S: LedgerStore>(
+    store: &S,
+    height: u64,
+) -> Result<Option<FinalizedBlock>, ConsensusError> {
+    let Some(block) = store.get_block_by_height(height)? else {
+        return Ok(None);
+    };
+    let Some(qc) = load_stored_qc(store, height)? else {
+        return Ok(None);
+    };
+    Ok(Some(FinalizedBlock { block, qc }))
+}
+
+/// Boot-time BFT verification of the stored tip: its proposer must belong to `validators` and the
+/// quorum certificate stored with it must verify against `validators` for exactly this block.
+#[allow(clippy::result_large_err)]
+fn verify_stored_tip<S: LedgerStore>(
+    store: &S,
+    validators: &ValidatorSet,
+    chain_id: u64,
+    tip_height: u64,
+) -> Result<(), ConsensusError> {
+    let tip = store.get_tip_block()?;
+    if !validators.contains(&tip.header.proposer) {
+        return Err(ConsensusError::InvalidStoredTip(format!(
+            "tip block {tip_height} was proposed by {}, which is not in the validator set",
+            tip.header.proposer
+        )));
+    }
+    let qc = load_stored_qc(store, tip_height)?
+        .ok_or(ConsensusError::MissingFinalityProof { height: tip_height })?;
+    let tip_hash = tip.hash()?;
+    if qc.height != tip_height || qc.block_hash != tip_hash {
+        return Err(ConsensusError::InvalidStoredTip(format!(
+            "stored QC (height {}, block {}) does not certify tip block {tip_height} ({tip_hash})",
+            qc.height, qc.block_hash
+        )));
+    }
+    qc.verify(validators, chain_id).map_err(|e| {
+        ConsensusError::InvalidStoredTip(format!("stored QC for tip {tip_height} is invalid: {e}"))
+    })?;
+    Ok(())
+}
+
 /// Wire message exchanged over P2P Gossipsub `/eleva/v1/consensus`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConsensusMessage {
@@ -763,7 +891,9 @@ impl CanonicalCodec for ConsensusMessage {
         match dec.read_u8("consensus_msg.tag")? {
             0x01 => Ok(Self::Proposal(Box::new(Proposal::decode_from(dec)?))),
             0x02 => Ok(Self::Vote(Vote::decode_from(dec)?)),
-            0x03 => Ok(Self::FinalizedBlock(Box::new(FinalizedBlock::decode_from(dec)?))),
+            0x03 => Ok(Self::FinalizedBlock(Box::new(FinalizedBlock::decode_from(
+                dec,
+            )?))),
             other => Err(CoreError::Encoding(format!(
                 "unknown consensus message tag 0x{other:02x}"
             ))),
@@ -787,10 +917,29 @@ pub struct BftStepResult {
     pub equivocation: Option<EquivocationEvidence>,
 }
 
+/// Sizes of the engine's per-height message buffers (diagnostics, metrics and tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferedMessageCounts {
+    /// Buffered (validated) proposals, at most one per round.
+    pub proposals: usize,
+    /// Executed candidate blocks kept for voting/finalization.
+    pub blocks: usize,
+    /// Prevotes held across all rounds.
+    pub prevotes: usize,
+    /// Precommits held across all rounds.
+    pub precommits: usize,
+    /// Distinct rounds with at least one buffered vote.
+    pub vote_rounds: usize,
+}
+
 /// Event-driven Tendermint BFT Consensus Engine backed by an ACID [`LedgerStore`].
 ///
 /// Enforces:
-/// - Anti-self-equivocation tracking (`own_signed_votes`).
+/// - Anti-self-equivocation tracking (`own_signed_votes`): a second vote is never signed for the
+///   same `(height, round, vote_type)`; the recorded vote is re-broadcast verbatim instead.
+/// - Crash safety: with a [`ConsensusWal`], every own vote, own proposal, lock change and valid
+///   value change is fsynced before the corresponding message leaves the engine, and all of it is
+///   restored on start (the engine resumes at the highest recorded round of the next height).
 /// - Strict Tendermint locking & valid-value polka rules (arXiv:1807.04938).
 /// - Independent `validate_and_apply_block` before voting or committing.
 /// - ML-DSA-87 Quorum Certificate verification and cryptographic equivocation capture.
@@ -816,14 +965,23 @@ pub struct TendermintEngine<S: LedgerStore> {
     prevotes: HashMap<u32, BTreeMap<Address, Vote>>,
     precommits: HashMap<u32, BTreeMap<Address, Vote>>,
 
-    // Persisted QCs for finalized heights (cached in RAM + durable in `LedgerStore::BLOCK_QCS`)
-    qcs_by_height: HashMap<u64, QuorumCertificate>,
+    // Optional epoch-based PoS validator-set rotation interval (QCs are NOT cached here: they are
+    // stored atomically with their blocks in `LedgerStore` and read back from there).
     epoch_length: Option<u64>,
 
     // Anti-self-equivocation guard, optional crash-safe WAL & captured Byzantine evidence
-    own_signed_votes: HashMap<(u64, u32, VoteType), Option<Hash384>>,
+    own_signed_votes: SignedVoteMap,
+    own_proposals: HashMap<(u64, u32), Proposal>,
     wal: Option<ConsensusWal>,
+    wal_truncated_tail_bytes: u64,
     equivocations: Vec<EquivocationEvidence>,
+    max_block_time_drift_ms: u64,
+
+    // Anti-DoS bookkeeping for the current height: rounds whose (authenticated) proposal failed
+    // validation, and `(validator, round, vote_type)` keys that already produced evidence.
+    rejected_proposal_rounds: BTreeSet<u32>,
+    equivocation_keys: BTreeSet<(Address, u32, VoteType)>,
+    round_prune_floor: u32,
 }
 
 #[allow(clippy::result_large_err)]
@@ -840,8 +998,9 @@ impl<S: LedgerStore> TendermintEngine<S> {
     }
 
     /// Initializes or cold-loads the Tendermint BFT engine with a persistent crash-safe
-    /// [`ConsensusWal`] at `wal_path`, restoring all previously signed votes into the
-    /// anti-self-equivocation guard before any new round can execute.
+    /// [`ConsensusWal`] at `wal_path` (bound to this chain and validator key), restoring every
+    /// previously signed vote and proposal and the Tendermint lock / valid value for the next
+    /// height before any new round can execute.
     pub fn initialize_or_load_with_wal(
         store: S,
         genesis_config: &GenesisConfig,
@@ -870,13 +1029,15 @@ impl<S: LedgerStore> TendermintEngine<S> {
             return Err(ConsensusError::UnknownValidator(local_address));
         }
 
-        let (wal, own_signed_votes) = match wal_path {
+        let (wal, wal_records) = match wal_path {
             Some(path) => {
-                let (opened_wal, persisted_votes) = ConsensusWal::open_or_create(path)?;
-                (Some(opened_wal), persisted_votes)
+                let (opened_wal, records) =
+                    ConsensusWal::open_or_create(path, genesis_config.chain_id, local_address)?;
+                (Some(opened_wal), records)
             }
-            None => (None, HashMap::new()),
+            None => (None, Vec::new()),
         };
+        let wal_truncated_tail_bytes = wal.as_ref().map_or(0, ConsensusWal::truncated_tail_bytes);
 
         let (genesis_block, genesis_state) = genesis_config.build_genesis()?;
         let expected_genesis_hash = genesis_block.hash()?;
@@ -903,12 +1064,21 @@ impl<S: LedgerStore> TendermintEngine<S> {
             });
         }
 
+        if meta.tip_height > 0 {
+            verify_stored_tip(
+                &store,
+                &validators,
+                genesis_config.chain_id,
+                meta.tip_height,
+            )?;
+        }
+
         let next_height = meta
             .tip_height
             .checked_add(1)
             .ok_or(CoreError::ArithmeticOverflow)?;
 
-        Ok(Self {
+        let mut engine = Self {
             store,
             validators,
             local_keypair,
@@ -928,12 +1098,135 @@ impl<S: LedgerStore> TendermintEngine<S> {
             blocks_by_hash: HashMap::new(),
             prevotes: HashMap::new(),
             precommits: HashMap::new(),
-            qcs_by_height: HashMap::new(),
             epoch_length: None,
-            own_signed_votes,
+            own_signed_votes: HashMap::new(),
+            own_proposals: HashMap::new(),
             wal,
+            wal_truncated_tail_bytes,
             equivocations: Vec::new(),
-        })
+            max_block_time_drift_ms: DEFAULT_MAX_BLOCK_TIME_DRIFT_MS,
+            rejected_proposal_rounds: BTreeSet::new(),
+            equivocation_keys: BTreeSet::new(),
+            round_prune_floor: 0,
+        };
+        engine.restore_from_wal(wal_records)?;
+        if let Some(wal) = engine.wal.as_mut() {
+            wal.prune_below(next_height)?;
+        }
+        Ok(engine)
+    }
+
+    /// Replays WAL records for the next height: own votes, own proposals, the Tendermint lock and
+    /// the valid value. Records below the next height are stale (already committed) and ignored.
+    fn restore_from_wal(&mut self, records: Vec<WalRecord>) -> Result<(), ConsensusError> {
+        let h = self.height;
+        let mut max_round: Option<u32> = None;
+        let mut lock: Option<(u32, Block)> = None;
+        let mut valid: Option<(u32, Block)> = None;
+
+        for rec in records {
+            let rec_height = rec.height();
+            if rec_height < h {
+                continue;
+            }
+            if rec_height > h {
+                return Err(ConsensusError::WalRecovery(format!(
+                    "WAL holds a record for height {rec_height} but the ledger's next height is {h}; \
+                     the ledger database appears to have been rolled back or replaced"
+                )));
+            }
+            let rec_round = rec.round();
+            max_round = Some(max_round.map_or(rec_round, |m| m.max(rec_round)));
+            match rec {
+                WalRecord::SignedVote(vote) => {
+                    let map = match vote.vote_type {
+                        VoteType::Prevote => self.prevotes.entry(vote.round).or_default(),
+                        VoteType::Precommit => self.precommits.entry(vote.round).or_default(),
+                    };
+                    map.insert(self.local_address, vote.clone());
+                    self.own_signed_votes
+                        .insert((vote.height, vote.round, vote.vote_type), vote);
+                }
+                WalRecord::SignedProposal(proposal) => {
+                    self.own_proposals
+                        .insert((proposal.height, proposal.round), proposal);
+                }
+                WalRecord::Lock { round, block, .. } => {
+                    if lock.as_ref().is_none_or(|(lr, _)| round >= *lr) {
+                        lock = Some((round, block.clone()));
+                    }
+                    if valid.as_ref().is_none_or(|(vr, _)| round >= *vr) {
+                        valid = Some((round, block));
+                    }
+                }
+                WalRecord::ValidValue { round, block, .. } => {
+                    if valid.as_ref().is_none_or(|(vr, _)| round >= *vr) {
+                        valid = Some((round, block));
+                    }
+                }
+            }
+        }
+
+        let Some(round) = max_round else {
+            return Ok(());
+        };
+        self.round = round;
+        self.step = if self
+            .own_signed_votes
+            .contains_key(&(h, round, VoteType::Precommit))
+        {
+            BftStep::Precommit
+        } else if self
+            .own_signed_votes
+            .contains_key(&(h, round, VoteType::Prevote))
+        {
+            BftStep::Prevote
+        } else {
+            BftStep::Propose
+        };
+
+        let tip = self.store.get_tip_block()?;
+        let state = self.store.load_world_state()?;
+        if let Some((locked_round, block)) = lock {
+            let hash = self.admit_recovered_block(&tip, &state, &block)?;
+            self.locked_value = Some(hash);
+            self.locked_round = Some(locked_round);
+        }
+        if let Some((valid_round, block)) = valid {
+            let hash = self.admit_recovered_block(&tip, &state, &block)?;
+            self.valid_value = Some((hash, block));
+            self.valid_round = Some(valid_round);
+        }
+        let own: Vec<Proposal> = self
+            .own_proposals
+            .iter()
+            .filter(|((ph, _), _)| *ph == h)
+            .map(|(_, p)| p.clone())
+            .collect();
+        for proposal in own {
+            self.admit_recovered_block(&tip, &state, &proposal.block)?;
+            self.proposals.insert(proposal.round, proposal);
+        }
+        Ok(())
+    }
+
+    fn admit_recovered_block(
+        &mut self,
+        tip: &Block,
+        state: &WorldState,
+        block: &Block,
+    ) -> Result<Hash384, ConsensusError> {
+        let hash = block.hash()?;
+        if !self.blocks_by_hash.contains_key(&hash) {
+            let new_state = validate_and_apply_block(&tip.header, state, block, &self.config)
+                .map_err(|e| {
+                    ConsensusError::WalRecovery(format!(
+                        "block {hash} recorded in the WAL no longer validates against the ledger tip: {e}"
+                    ))
+                })?;
+            self.blocks_by_hash.insert(hash, (block.clone(), new_state));
+        }
+        Ok(hash)
     }
 
     pub const fn mode(&self) -> ConsensusMode {
@@ -968,23 +1261,88 @@ impl<S: LedgerStore> TendermintEngine<S> {
         &self.equivocations
     }
 
-    pub fn qc_for_height(&self, height: u64) -> Option<&QuorumCertificate> {
-        self.qcs_by_height.get(&height)
+    pub fn qc_for_height(&self, height: u64) -> Result<Option<QuorumCertificate>, ConsensusError> {
+        load_stored_qc(&self.store, height)
     }
 
-    /// Loads the finalized ML-DSA-87 [`QuorumCertificate`] for `height`, checking the in-memory
-    /// cache first and falling back to durable persistent storage (`BLOCK_QCS`) across restarts.
+    /// Round in which this validator is locked, if any (`locked_round`).
+    pub const fn locked_round(&self) -> Option<u32> {
+        self.locked_round
+    }
+
+    /// Block hash this validator is locked on, if any (`locked_value`).
+    pub const fn locked_value(&self) -> Option<Hash384> {
+        self.locked_value
+    }
+
+    /// Round of the most recent polka this validator observed, if any (`valid_round`).
+    pub const fn valid_round(&self) -> Option<u32> {
+        self.valid_round
+    }
+
+    /// Hash of the valid value this validator would re-propose, if any (`valid_value`).
+    pub fn valid_value_hash(&self) -> Option<Hash384> {
+        self.valid_value.as_ref().map(|(h, _)| *h)
+    }
+
+    /// Current sizes of the per-height proposal/block/vote buffers.
+    pub fn buffered_message_counts(&self) -> BufferedMessageCounts {
+        let rounds: BTreeSet<u32> = self
+            .prevotes
+            .iter()
+            .chain(self.precommits.iter())
+            .filter(|(_, m)| !m.is_empty())
+            .map(|(r, _)| *r)
+            .collect();
+        BufferedMessageCounts {
+            proposals: self.proposals.len(),
+            blocks: self.blocks_by_hash.len(),
+            prevotes: self.prevotes.values().map(BTreeMap::len).sum(),
+            precommits: self.precommits.values().map(BTreeMap::len).sum(),
+            vote_rounds: rounds.len(),
+        }
+    }
+
+    /// Maximum amount (ms) a proposed block's timestamp may lead the local clock.
+    pub const fn max_block_time_drift_ms(&self) -> u64 {
+        self.max_block_time_drift_ms
+    }
+
+    /// Sets how far (ms) a proposed block's timestamp may lead the local clock before the
+    /// proposal is prevoted nil (default [`DEFAULT_MAX_BLOCK_TIME_DRIFT_MS`]).
+    pub fn set_max_block_time_drift_ms(&mut self, drift_ms: u64) {
+        self.max_block_time_drift_ms = drift_ms;
+    }
+
+    /// Bytes of a torn trailing WAL record truncated during start-up (`0` if the WAL was clean).
+    pub const fn wal_truncated_tail_bytes(&self) -> u64 {
+        self.wal_truncated_tail_bytes
+    }
+
+    /// The validator's own already-signed proposal and votes for the current `(height, round)`,
+    /// byte-for-byte as first signed. Re-broadcasting these (for example after a restart) never
+    /// creates a new signature and therefore can never equivocate.
+    pub fn rebroadcast_messages(&self) -> Vec<ConsensusMessage> {
+        let mut out = Vec::new();
+        if let Some(p) = self.own_proposals.get(&(self.height, self.round)) {
+            out.push(ConsensusMessage::Proposal(Box::new(p.clone())));
+        }
+        for vt in [VoteType::Prevote, VoteType::Precommit] {
+            if let Some(v) = self.own_signed_votes.get(&(self.height, self.round, vt)) {
+                out.push(ConsensusMessage::Vote(v.clone()));
+            }
+        }
+        out
+    }
+
+    /// Loads the finalized ML-DSA-87 [`QuorumCertificate`] for `height` from durable storage
+    /// (the QC committed atomically with its block). Same as [`Self::qc_for_height`]; there is no
+    /// separate in-memory QC cache, so the result is identical before and after a restart.
     pub fn load_qc_for_height(
         &self,
         height: u64,
     ) -> Result<Option<QuorumCertificate>, ConsensusError> {
-        if let Some(qc) = self.qcs_by_height.get(&height) {
-            return Ok(Some(qc.clone()));
-        }
-        match self.store.get_block_qc(height)? {
-            Some(bytes) => Ok(Some(QuorumCertificate::decode_canonical(&bytes)?)),
-            None => Ok(None),
-        }
+        load_stored_qc(&self.store, height)
     }
 
     /// Enables dynamic epoch-based Proof-of-Stake validator set rotation every `epoch_length` blocks.
@@ -997,14 +1355,21 @@ impl<S: LedgerStore> TendermintEngine<S> {
     }
 
     /// Starts `round` at current `height`. If this validator is the round proposer, produces
-    /// (or re-proposes `valid_value`) a candidate block, signs the `Proposal`, and emits both
-    /// the `Proposal` and our own `Prevote`.
+    /// (or re-proposes `valid_value`) a candidate block, signs the `Proposal`, durably records it
+    /// in the WAL, and emits both the `Proposal` and our own `Prevote`.
+    ///
+    /// If this validator already signed a proposal for `(height, round)` (for example before a
+    /// crash), that exact proposal is re-emitted instead of signing a second, different one.
+    /// Requests to start a round below the current round are ignored.
     pub fn start_round(
         &mut self,
         round: u32,
         candidate_txs: Vec<Transaction>,
         timestamp_ms: u64,
     ) -> Result<Vec<ConsensusMessage>, ConsensusError> {
+        if round < self.round {
+            return Ok(Vec::new());
+        }
         self.round = round;
         self.step = BftStep::Propose;
 
@@ -1012,37 +1377,50 @@ impl<S: LedgerStore> TendermintEngine<S> {
             return Ok(Vec::new());
         }
 
-        let (block, valid_round) = if let Some((_, ref valid_block)) = self.valid_value {
-            // Re-propose valid_value per Tendermint Algorithm 1 line 16.
-            (valid_block.clone(), self.valid_round)
+        let proposal = if let Some(existing) = self.own_proposals.get(&(self.height, round)) {
+            existing.clone()
         } else {
-            let tip = self.store.get_tip_block()?;
-            let state = self.store.load_world_state()?;
-            let ts = timestamp_ms.max(tip.header.timestamp_ms);
-            let (blk, _) = produce_block(
-                &tip.header,
-                &state,
-                candidate_txs,
+            let (block, valid_round) = if let Some((_, ref valid_block)) = self.valid_value {
+                // Re-propose valid_value per Tendermint Algorithm 1 line 16.
+                (valid_block.clone(), self.valid_round)
+            } else {
+                let tip = self.store.get_tip_block()?;
+                let state = self.store.load_world_state()?;
+                let ts = timestamp_ms.max(tip.header.timestamp_ms);
+                let (blk, _) = produce_block(
+                    &tip.header,
+                    &state,
+                    candidate_txs,
+                    &self.local_keypair,
+                    ts,
+                    &self.config,
+                )?;
+                (blk, None)
+            };
+
+            let proposal = Proposal::sign_new(
+                self.config.chain_id,
+                round,
+                valid_round,
+                block,
                 &self.local_keypair,
-                ts,
-                &self.config,
             )?;
-            (blk, None)
+            // Durably record our own proposal BEFORE it can leave the node.
+            if let Some(ref mut wal) = self.wal {
+                wal.append(&WalRecord::SignedProposal(proposal.clone()))?;
+            }
+            self.own_proposals
+                .insert((self.height, round), proposal.clone());
+            proposal
         };
 
-        let proposal = Proposal::sign_new(
-            self.config.chain_id,
-            round,
-            valid_round,
-            block,
-            &self.local_keypair,
-        )?;
         let prop_msg = ConsensusMessage::Proposal(Box::new(proposal.clone()));
         let mut outbound = vec![prop_msg];
 
         // Process our own proposal so we immediately emit our Prevote.
         let step_res = self.handle_proposal(proposal)?;
         outbound.extend(step_res.outbound);
+        self.prune_stale_rounds();
         Ok(outbound)
     }
 
@@ -1099,14 +1477,27 @@ impl<S: LedgerStore> TendermintEngine<S> {
                 self.maybe_prevote_buffered_proposal(cur_round, &mut res)?;
             }
         }
+        self.prune_stale_rounds();
         Ok(res.outbound)
     }
 
     /// Processes an inbound [`ConsensusMessage`] (Proposal, Vote, or FinalizedBlock).
+    ///
+    /// Cheap checks (height, round window, sender, duplicates) run before any signature
+    /// verification; messages outside the accepted round window are ignored (`Ok` with an empty
+    /// result) rather than buffered.
     pub fn on_message(&mut self, msg: ConsensusMessage) -> Result<BftStepResult, ConsensusError> {
         match msg {
-            ConsensusMessage::Proposal(prop) => self.handle_proposal(*prop),
-            ConsensusMessage::Vote(vote) => self.handle_vote(vote),
+            ConsensusMessage::Proposal(prop) => {
+                let res = self.handle_proposal(*prop);
+                self.prune_stale_rounds();
+                res
+            }
+            ConsensusMessage::Vote(vote) => {
+                let res = self.handle_vote(vote);
+                self.prune_stale_rounds();
+                res
+            }
             ConsensusMessage::FinalizedBlock(fb) => {
                 // Idempotently ignore gossiped FinalizedBlock announcements for heights we
                 // already committed with the exact same block hash.
@@ -1139,6 +1530,23 @@ impl<S: LedgerStore> TendermintEngine<S> {
                 finalized.block.header.proposer,
             ));
         }
+        // 0. Cheap structural checks before any signature verification or state access.
+        if finalized.block.header.chain_id != self.config.chain_id
+            || finalized.qc.chain_id != self.config.chain_id
+        {
+            return Err(CoreError::ChainIdMismatch {
+                expected: self.config.chain_id,
+                actual: finalized.block.header.chain_id,
+            }
+            .into());
+        }
+        if finalized.block.header.height != self.height {
+            return Err(CoreError::InvalidBlockHeight {
+                expected: self.height,
+                actual: finalized.block.header.height,
+            }
+            .into());
+        }
         let block_hash = finalized.block.hash()?;
         if finalized.qc.height != finalized.block.header.height
             || finalized.qc.block_hash != block_hash
@@ -1146,6 +1554,14 @@ impl<S: LedgerStore> TendermintEngine<S> {
             return Err(ConsensusError::InvalidBftMessage(
                 "FinalizedBlock QC height/hash does not match block".into(),
             ));
+        }
+        let tip_meta = self.store.chain_meta()?;
+        if finalized.block.header.prev_hash != tip_meta.tip_hash {
+            return Err(CoreError::InvalidPrevHash {
+                expected: tip_meta.tip_hash,
+                actual: finalized.block.header.prev_hash,
+            }
+            .into());
         }
 
         // 1. Verify >2/3 ML-DSA-87 Quorum Certificate independently of P2P transport!
@@ -1159,21 +1575,20 @@ impl<S: LedgerStore> TendermintEngine<S> {
         let new_state =
             validate_and_apply_block(&tip.header, &current_state, &finalized.block, &self.config)?;
 
-        // 3. Commit block & QC atomically to `redb` and advance consensus height.
+        // 3. Commit block + QC atomically to `redb` and advance consensus height.
         let qc_bytes = finalized.qc.encode_canonical()?;
-        self.store.commit_block(&finalized.block, &new_state)?;
+        self.store
+            .commit_finalized_block(&finalized.block, &new_state, &qc_bytes)?;
         let height = finalized.block.header.height;
-        self.store.put_block_qc(height, &qc_bytes)?;
         let round = finalized.qc.round;
         let quorum_signatures = finalized.qc.precommits.len();
-        self.qcs_by_height.insert(height, finalized.qc);
 
         let mut tx_ids = Vec::with_capacity(finalized.block.transactions.len());
         for tx in &finalized.block.transactions {
             tx_ids.push(tx.tx_id()?);
         }
 
-        self.advance_height(height + 1);
+        self.advance_height(height + 1)?;
 
         Ok(SealedBlock {
             block: finalized.block,
@@ -1188,15 +1603,44 @@ impl<S: LedgerStore> TendermintEngine<S> {
     }
 
     fn handle_proposal(&mut self, proposal: Proposal) -> Result<BftStepResult, ConsensusError> {
-        if proposal.height != self.height {
+        if proposal.height != self.height || !self.round_in_window(proposal.round) {
             return Ok(BftStepResult::default());
         }
+        if let Some(existing) = self.proposals.get(&proposal.round) {
+            if *existing != proposal {
+                // At most one proposal per (height, round) (and so per proposer): the first
+                // valid one wins; later ones are ignored without verifying or executing them.
+                return Ok(BftStepResult::default());
+            }
+            // Identical re-delivery (or our own re-broadcast): already verified and validated.
+            let mut result = BftStepResult::default();
+            let prop_round = proposal.round;
+            self.maybe_prevote_buffered_proposal(prop_round, &mut result)?;
+            self.check_quorums(prop_round, &mut result)?;
+            return Ok(result);
+        }
+        if self.rejected_proposal_rounds.contains(&proposal.round) {
+            // An authenticated proposal for this round already failed validation.
+            return Ok(BftStepResult::default());
+        }
+        // `Proposal::verify` performs its cheap checks (chain id, height, expected proposer,
+        // valid_round, algorithm) before the header and proposal signature verifications.
         let block_hash = proposal.verify(&self.validators, self.config.chain_id)?;
 
-        // Validate candidate block deterministically against current persisted state.
+        // Validate candidate block deterministically against current persisted state, and
+        // reject blocks whose timestamp leads the local clock by more than the allowed drift.
         let tip = self.store.get_tip_block()?;
         let state = self.store.load_world_state()?;
-        let valid_state = validate_and_apply_block(&tip.header, &state, &proposal.block, &self.config);
+        let latest_allowed = local_unix_ms().saturating_add(self.max_block_time_drift_ms);
+        let valid_state = if proposal.block.header.timestamp_ms > latest_allowed {
+            Err(ConsensusError::InvalidBftMessage(format!(
+                "proposed block timestamp {} is more than {} ms ahead of the local clock",
+                proposal.block.header.timestamp_ms, self.max_block_time_drift_ms
+            )))
+        } else {
+            validate_and_apply_block(&tip.header, &state, &proposal.block, &self.config)
+                .map_err(ConsensusError::from)
+        };
 
         let mut result = BftStepResult::default();
         let prop_round = proposal.round;
@@ -1206,12 +1650,16 @@ impl<S: LedgerStore> TendermintEngine<S> {
                 .insert(block_hash, (proposal.block.clone(), new_state));
             self.proposals.insert(prop_round, proposal);
             self.maybe_prevote_buffered_proposal(prop_round, &mut result)?;
-        } else if prop_round == self.round && self.step == BftStep::Propose {
-            // Invalid candidate block -> Prevote(nil).
-            self.step = BftStep::Prevote;
-            result
-                .outbound
-                .extend(self.cast_vote(VoteType::Prevote, None)?);
+        } else {
+            // Remember the round so further proposals for it are not re-executed.
+            self.rejected_proposal_rounds.insert(prop_round);
+            if prop_round == self.round && self.step == BftStep::Propose {
+                // Invalid candidate block -> Prevote(nil).
+                self.step = BftStep::Prevote;
+                result
+                    .outbound
+                    .extend(self.cast_vote(VoteType::Prevote, None)?);
+            }
         }
 
         // Re-check if waiting precommits/prevotes can now finalize with this block body available.
@@ -1259,34 +1707,60 @@ impl<S: LedgerStore> TendermintEngine<S> {
     }
 
     fn handle_vote(&mut self, vote: Vote) -> Result<BftStepResult, ConsensusError> {
-        if vote.height != self.height {
+        if vote.height != self.height || !self.round_in_window(vote.round) {
             return Ok(BftStepResult::default());
         }
-        vote.verify(&self.validators, self.config.chain_id)?;
+        if vote.chain_id != self.config.chain_id {
+            return Err(CoreError::ChainIdMismatch {
+                expected: self.config.chain_id,
+                actual: vote.chain_id,
+            }
+            .into());
+        }
+        if !self.validators.contains(&vote.validator) {
+            return Err(ConsensusError::UnknownValidator(vote.validator));
+        }
 
         let mut result = BftStepResult::default();
         let v_round = vote.round;
         let v_addr = vote.validator;
+        let v_type = vote.vote_type;
 
-        let map = match vote.vote_type {
-            VoteType::Prevote => self.prevotes.entry(v_round).or_default(),
-            VoteType::Precommit => self.precommits.entry(v_round).or_default(),
-        };
-
-        if let Some(existing) = map.get(&v_addr) {
-            if existing.block_hash != vote.block_hash {
-                // Byzantine double-vote detected! Record verifiable EquivocationEvidence.
-                let evidence = EquivocationEvidence {
-                    vote_a: existing.clone(),
-                    vote_b: vote,
-                };
-                evidence.verify(&self.validators, self.config.chain_id)?;
-                self.equivocations.push(evidence.clone());
-                result.equivocation = Some(evidence);
+        let existing = match v_type {
+            VoteType::Prevote => self.prevotes.get(&v_round),
+            VoteType::Precommit => self.precommits.get(&v_round),
+        }
+        .and_then(|m| m.get(&v_addr));
+        if let Some(existing) = existing {
+            // Duplicates and re-signed votes for the same target need no verification; a
+            // conflicting vote is verified and recorded as evidence at most once per
+            // (validator, height, round, vote_type).
+            if existing.block_hash == vote.block_hash
+                || self.equivocation_keys.contains(&(v_addr, v_round, v_type))
+            {
+                return Ok(result);
             }
+            vote.verify(&self.validators, self.config.chain_id)?;
+            // Byzantine double-vote detected! Record verifiable EquivocationEvidence (the
+            // stored vote was verified when it was first accepted).
+            let evidence = EquivocationEvidence {
+                vote_a: existing.clone(),
+                vote_b: vote,
+            };
+            self.equivocation_keys.insert((v_addr, v_round, v_type));
+            if self.equivocations.len() >= MAX_RETAINED_EQUIVOCATIONS {
+                self.equivocations.remove(0);
+            }
+            self.equivocations.push(evidence.clone());
+            result.equivocation = Some(evidence);
             return Ok(result);
         }
 
+        vote.verify(&self.validators, self.config.chain_id)?;
+        let map = match v_type {
+            VoteType::Prevote => self.prevotes.entry(v_round).or_default(),
+            VoteType::Precommit => self.precommits.entry(v_round).or_default(),
+        };
         map.insert(v_addr, vote);
 
         // If votes for a higher round reach >1/3 (f+1), fast-forward round (Tendermint skip-round rule).
@@ -1326,13 +1800,12 @@ impl<S: LedgerStore> TendermintEngine<S> {
         };
         qc.verify(&self.validators, self.config.chain_id)?;
 
-        // Commit block & QC durably to persistent `redb` storage.
+        // Commit block + QC atomically to persistent `redb` storage (same write transaction).
         let qc_bytes = qc.encode_canonical()?;
-        self.store.commit_block(&block, &new_state)?;
+        self.store
+            .commit_finalized_block(&block, &new_state, &qc_bytes)?;
         let committed_height = block.header.height;
-        self.store.put_block_qc(committed_height, &qc_bytes)?;
         let quorum_signatures = qc.precommits.len();
-        self.qcs_by_height.insert(committed_height, qc.clone());
 
         let mut tx_ids = Vec::with_capacity(block.transactions.len());
         for tx in &block.transactions {
@@ -1357,7 +1830,7 @@ impl<S: LedgerStore> TendermintEngine<S> {
                 qc: qc.clone(),
             })));
         result.finalized = Some((sealed, qc));
-        self.advance_height(committed_height + 1);
+        self.advance_height(committed_height + 1)?;
         Ok(true)
     }
 
@@ -1377,16 +1850,27 @@ impl<S: LedgerStore> TendermintEngine<S> {
 
             // 2. Check >2/3 Prevotes for a block (polka) at current round -> lock & Precommit(block).
             if round == self.round
-                && let Some((target, _)) = self.find_vote_quorum(VoteType::Prevote, round, threshold)
+                && let Some((target, _)) =
+                    self.find_vote_quorum(VoteType::Prevote, round, threshold)
             {
                 match target {
                     Some(hash) => {
                         if let Some((block, _)) = self.blocks_by_hash.get(&hash).cloned() {
-                            self.valid_value = Some((hash, block));
-                            self.valid_round = Some(round);
                             if self.step != BftStep::Precommit {
-                                self.locked_value = Some(hash);
-                                self.locked_round = Some(round);
+                                let already_precommitted = self.own_signed_votes.contains_key(&(
+                                    self.height,
+                                    round,
+                                    VoteType::Precommit,
+                                ));
+                                if already_precommitted {
+                                    // We already signed a precommit in this round (e.g. nil before
+                                    // a crash): do not lock on a value we did not precommit.
+                                    self.record_valid_value(round, hash, &block)?;
+                                } else {
+                                    // Lock (durably, together with the valid value) BEFORE the
+                                    // precommit can leave the node.
+                                    self.record_lock(round, hash, &block)?;
+                                }
                                 self.step = BftStep::Precommit;
                                 result
                                     .outbound
@@ -1395,6 +1879,8 @@ impl<S: LedgerStore> TendermintEngine<S> {
                                 if self.try_finalize_round(round, threshold, result)? {
                                     return Ok(());
                                 }
+                            } else {
+                                self.record_valid_value(round, hash, &block)?;
                             }
                         }
                     }
@@ -1438,9 +1924,10 @@ impl<S: LedgerStore> TendermintEngine<S> {
         block_hash: Option<Hash384>,
     ) -> Result<Vec<ConsensusMessage>, ConsensusError> {
         let key = (self.height, self.round, vote_type);
-        if self.own_signed_votes.contains_key(&key) {
-            // Anti-self-equivocation guard: NEVER sign two votes at the same (height, round, vote_type).
-            return Ok(Vec::new());
+        if let Some(existing) = self.own_signed_votes.get(&key) {
+            // Anti-self-equivocation guard: NEVER sign two votes at the same
+            // (height, round, vote_type). Re-broadcast the recorded vote verbatim instead.
+            return Ok(vec![ConsensusMessage::Vote(existing.clone())]);
         }
         let vote = Vote::sign_new(
             self.config.chain_id,
@@ -1450,10 +1937,11 @@ impl<S: LedgerStore> TendermintEngine<S> {
             block_hash,
             &self.local_keypair,
         )?;
+        // Durably record the signed vote BEFORE it can leave the node.
         if let Some(ref mut wal) = self.wal {
-            wal.append_signed_vote(self.height, self.round, vote_type, block_hash)?;
+            wal.append_signed_vote(&vote)?;
         }
-        self.own_signed_votes.insert(key, block_hash);
+        self.own_signed_votes.insert(key, vote.clone());
 
         // Record our own vote locally as well.
         let map = match vote_type {
@@ -1463,6 +1951,58 @@ impl<S: LedgerStore> TendermintEngine<S> {
         map.insert(self.local_address, vote.clone());
 
         Ok(vec![ConsensusMessage::Vote(vote)])
+    }
+
+    /// Locks on `hash` at `round` (also setting the valid value), recording it durably first.
+    fn record_lock(
+        &mut self,
+        round: u32,
+        hash: Hash384,
+        block: &Block,
+    ) -> Result<(), ConsensusError> {
+        let unchanged = self.locked_value == Some(hash)
+            && self.locked_round == Some(round)
+            && self.valid_round == Some(round)
+            && self.valid_value.as_ref().is_some_and(|(h, _)| *h == hash);
+        if unchanged {
+            return Ok(());
+        }
+        if let Some(ref mut wal) = self.wal {
+            wal.append(&WalRecord::Lock {
+                height: self.height,
+                round,
+                block: block.clone(),
+            })?;
+        }
+        self.locked_value = Some(hash);
+        self.locked_round = Some(round);
+        self.valid_value = Some((hash, block.clone()));
+        self.valid_round = Some(round);
+        Ok(())
+    }
+
+    /// Updates the valid value to `hash` at `round`, recording it durably first.
+    fn record_valid_value(
+        &mut self,
+        round: u32,
+        hash: Hash384,
+        block: &Block,
+    ) -> Result<(), ConsensusError> {
+        if self.valid_round == Some(round)
+            && self.valid_value.as_ref().is_some_and(|(h, _)| *h == hash)
+        {
+            return Ok(());
+        }
+        if let Some(ref mut wal) = self.wal {
+            wal.append(&WalRecord::ValidValue {
+                height: self.height,
+                round,
+                block: block.clone(),
+            })?;
+        }
+        self.valid_value = Some((hash, block.clone()));
+        self.valid_round = Some(round);
+        Ok(())
     }
 
     fn has_polka(&self, round: u32, block_hash: Hash384) -> bool {
@@ -1511,7 +2051,48 @@ impl<S: LedgerStore> TendermintEngine<S> {
             .map(|(target, (_, votes))| (target, votes))
     }
 
-    fn advance_height(&mut self, next_height: u64) {
+    /// Whether messages for `round` (at the current height) are accepted: not more than
+    /// [`MAX_FUTURE_ROUNDS`] ahead of the local round, and not more than
+    /// [`MAX_PAST_ROUNDS_RETAINED`] behind it unless it is the locked or valid round.
+    fn round_in_window(&self, round: u32) -> bool {
+        if round > self.round.saturating_add(MAX_FUTURE_ROUNDS) {
+            return false;
+        }
+        round >= self.round.saturating_sub(MAX_PAST_ROUNDS_RETAINED)
+            || self.locked_round == Some(round)
+            || self.valid_round == Some(round)
+    }
+
+    /// Drops buffered proposals, blocks and votes for rounds that fell out of the accepted
+    /// window (keeping the locked/valid rounds and the locked/valid blocks).
+    fn prune_stale_rounds(&mut self) {
+        let floor = self.round.saturating_sub(MAX_PAST_ROUNDS_RETAINED);
+        if floor <= self.round_prune_floor {
+            return;
+        }
+        self.round_prune_floor = floor;
+        let keep = |r: u32, locked: Option<u32>, valid: Option<u32>| {
+            r >= floor || locked == Some(r) || valid == Some(r)
+        };
+        let (locked, valid) = (self.locked_round, self.valid_round);
+        self.proposals.retain(|r, _| keep(*r, locked, valid));
+        self.prevotes.retain(|r, _| keep(*r, locked, valid));
+        self.precommits.retain(|r, _| keep(*r, locked, valid));
+        self.rejected_proposal_rounds
+            .retain(|r| keep(*r, locked, valid));
+        self.equivocation_keys
+            .retain(|(_, r, _)| keep(*r, locked, valid));
+        let mut needed: BTreeSet<Hash384> = self
+            .proposals
+            .values()
+            .filter_map(|p| p.block.hash().ok())
+            .collect();
+        needed.extend(self.locked_value);
+        needed.extend(self.valid_value.as_ref().map(|(h, _)| *h));
+        self.blocks_by_hash.retain(|h, _| needed.contains(h));
+    }
+
+    fn advance_height(&mut self, next_height: u64) -> Result<(), ConsensusError> {
         let completed_height = next_height.saturating_sub(1);
         if let Some(epoch) = self.epoch_length
             && epoch > 0
@@ -1533,5 +2114,16 @@ impl<S: LedgerStore> TendermintEngine<S> {
         self.blocks_by_hash.clear();
         self.prevotes.clear();
         self.precommits.clear();
+        self.rejected_proposal_rounds.clear();
+        self.equivocation_keys.clear();
+        self.round_prune_floor = 0;
+        self.own_signed_votes
+            .retain(|(h, _, _), _| *h >= next_height);
+        self.own_proposals.retain(|(h, _), _| *h >= next_height);
+        // Records below the committed height can never be needed again: prune them durably.
+        if let Some(ref mut wal) = self.wal {
+            wal.prune_below(next_height)?;
+        }
+        Ok(())
     }
 }

@@ -53,7 +53,7 @@ impl StateSnapshot {
         let meta = store.chain_meta()?;
         let tip_block = store.get_tip_block()?;
         let world_state = store.load_world_state()?;
-        let tip_qc_bytes = store.get_block_qc(meta.tip_height)?;
+        let tip_qc_bytes = store.get_finality_proof(meta.tip_height)?;
         let state_root = world_state.state_root();
 
         let mut snapshot = Self {

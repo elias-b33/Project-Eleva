@@ -17,6 +17,8 @@ import type {
 } from "./types";
 
 const POLL_INTERVAL_MS = 5000;
+// The idle auto-lock itself is enforced in Rust (`auto_lock_secs`, 30..=3600 s, checked on
+// every vault operation); the UI only reports activity and polls the lock state.
 const ACTIVITY_THROTTLE_MS = 15000;
 const IDLE_CHECK_INTERVAL_MS = 10000;
 
@@ -242,14 +244,14 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleLock = async () => {
+  const handleLock = useCallback(async () => {
     try {
       const locked = await walletApi.lockWallet();
       applyLockedTransition(locked, false);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, [applyLockedTransition]);
 
   if (initializing) {
     return (

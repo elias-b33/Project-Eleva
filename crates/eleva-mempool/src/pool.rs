@@ -64,6 +64,49 @@ pub struct MempoolEntry {
     pub received_seq: u64,
 }
 
+/// A transaction whose stateless checks and post-quantum signature have been verified for a
+/// specific `(chain_id, min_tx_fee)` policy.
+///
+/// Create it with [`VerifiedTransaction::verify`] (e.g. on a blocking worker thread, away from
+/// the consensus task) and admit it with [`Mempool::submit_verified`], which then only performs
+/// the cheap stateful checks under the mempool lock.
+#[derive(Debug, Clone)]
+pub struct VerifiedTransaction {
+    tx: Transaction,
+    tx_id: Hash384,
+    encoded_bytes: usize,
+    chain_id: u64,
+    min_tx_fee: u64,
+}
+
+impl VerifiedTransaction {
+    /// Runs [`Transaction::verify_stateless`] for `(chain_id, min_tx_fee)`.
+    pub fn verify(tx: Transaction, chain_id: u64, min_tx_fee: u64) -> Result<Self, MempoolError> {
+        tx.verify_stateless(chain_id, min_tx_fee)?;
+        let encoded_bytes = tx.encode_canonical()?.len();
+        let tx_id = tx.tx_id()?;
+        Ok(Self {
+            tx,
+            tx_id,
+            encoded_bytes,
+            chain_id,
+            min_tx_fee,
+        })
+    }
+
+    pub fn tx(&self) -> &Transaction {
+        &self.tx
+    }
+
+    pub const fn tx_id(&self) -> Hash384 {
+        self.tx_id
+    }
+
+    pub fn into_inner(self) -> Transaction {
+        self.tx
+    }
+}
+
 /// Signature-verified, DoS-bounded transaction pool with per-account contiguous nonce queues,
 /// Replace-By-Fee (RBF), cumulative balance accounting, and fee-prioritized block selection.
 #[derive(Debug)]
@@ -162,26 +205,73 @@ impl Mempool {
 
     /// Validates and admits `tx` into the mempool against `sender_account` (committed on-chain state).
     ///
-    /// Security checks performed before admission:
+    /// Security checks performed before admission, cheapest first (DoS mitigation):
     /// 1. Duplicate rejection.
-    /// 2. Full stateless check (`chain_id`, size bounds, fee floor, address binding, **ML-DSA-87 signature verify**).
-    /// 3. Contiguous per-sender nonce check (with RBF >= +10% fee bump for exact existing nonce).
-    /// 4. Cumulative balance check across all queued transactions from `sender`.
-    /// 5. Per-sender queue cap, global count cap, and global byte cap (evicting lowest-fee tail only if incoming pays more).
+    /// 2. Cheap stateless checks (`chain_id`, size bounds, fee floor, amount).
+    /// 3. Contiguous per-sender nonce check (with RBF >= +10% fee bump for exact existing nonce),
+    ///    per-sender queue cap and cumulative balance check across all queued transactions.
+    /// 4. Only then: public-key binding and **post-quantum signature verification**.
+    /// 5. Global count cap and global byte cap (evicting lowest-fee tail only if incoming pays more).
+    ///
+    /// To keep the signature verification off a latency-sensitive task, verify with
+    /// [`VerifiedTransaction::verify`] elsewhere and admit with [`Self::submit_verified`].
     pub fn submit(
         &mut self,
         tx: Transaction,
         sender_account: AccountState,
     ) -> Result<Hash384, MempoolError> {
-        let encoded_bytes = tx.encode_canonical()?.len();
+        self.precheck(&tx, &sender_account)?;
+        let verified =
+            VerifiedTransaction::verify(tx, self.config.chain_id, self.config.min_tx_fee)?;
+        self.admit(verified, sender_account)
+    }
+
+    /// Admits a transaction whose signature was already verified by [`VerifiedTransaction::verify`].
+    ///
+    /// All stateful checks are (re-)applied against `sender_account` and the current pool. If the
+    /// transaction was verified under a different chain id or a lower fee floor than this pool's
+    /// policy, it is fully re-verified.
+    pub fn submit_verified(
+        &mut self,
+        verified: VerifiedTransaction,
+        sender_account: AccountState,
+    ) -> Result<Hash384, MempoolError> {
+        if verified.chain_id != self.config.chain_id || verified.min_tx_fee < self.config.min_tx_fee
+        {
+            return self.submit(verified.into_inner(), sender_account);
+        }
+        if self.by_id.contains_key(&verified.tx_id) {
+            return Err(MempoolError::DuplicateTransaction(verified.tx_id));
+        }
+        self.admit(verified, sender_account)
+    }
+
+    /// Runs every admission check that does not need signature verification: duplicate, cheap
+    /// stateless checks, nonce/RBF/per-sender queue and cumulative balance. Returns the tx id.
+    ///
+    /// Callers can use this to drop transactions that would be rejected anyway before spending
+    /// a post-quantum signature verification on them.
+    pub fn precheck(
+        &self,
+        tx: &Transaction,
+        sender_account: &AccountState,
+    ) -> Result<Hash384, MempoolError> {
         let tx_id = tx.tx_id()?;
         if self.by_id.contains_key(&tx_id) {
             return Err(MempoolError::DuplicateTransaction(tx_id));
         }
+        tx.precheck_stateless(self.config.chain_id, self.config.min_tx_fee)?;
+        self.check_queue_admission(tx, sender_account)?;
+        Ok(tx_id)
+    }
 
-        // Full stateless validation including ML-DSA-87 signature verification.
-        tx.verify_stateless(self.config.chain_id, self.config.min_tx_fee)?;
-
+    /// Nonce / replace-by-fee / per-sender queue / cumulative balance checks. Returns the id of
+    /// the queued transaction with the same nonce, if this is a replacement.
+    fn check_queue_admission(
+        &self,
+        tx: &Transaction,
+        sender_account: &AccountState,
+    ) -> Result<Option<Hash384>, MempoolError> {
         let sender = tx.unsigned.sender;
         let nonce = tx.unsigned.nonce;
         let incoming_fee = tx.unsigned.fee;
@@ -268,6 +358,26 @@ impl Mempool {
                 required: total_required,
             });
         }
+        Ok(existing_same_nonce_id)
+    }
+
+    /// Final admission of a signature-verified transaction: stateful checks, global limits with
+    /// fee-based eviction, and insertion.
+    fn admit(
+        &mut self,
+        verified: VerifiedTransaction,
+        sender_account: AccountState,
+    ) -> Result<Hash384, MempoolError> {
+        let existing_same_nonce_id = self.check_queue_admission(&verified.tx, &sender_account)?;
+        let VerifiedTransaction {
+            tx,
+            tx_id,
+            encoded_bytes,
+            ..
+        } = verified;
+        let sender = tx.unsigned.sender;
+        let nonce = tx.unsigned.nonce;
+        let incoming_fee = tx.unsigned.fee;
 
         // Check global pool limits and evict lowest-fee tail entries if necessary (and permitted).
         let old_bytes = existing_same_nonce_id.map_or(0, |id| self.by_id[&id].encoded_bytes);
@@ -302,10 +412,19 @@ impl Mempool {
                     nonce_map
                         .iter()
                         .rev()
-                        .find(|&(&n, _)| !victims.iter().any(|(va, vn, _, _)| *va == addr && *vn == n))
+                        .find(|&(&n, _)| {
+                            !victims.iter().any(|(va, vn, _, _)| *va == addr && *vn == n)
+                        })
                         .map(|(&n, &id)| {
                             let entry = &self.by_id[&id];
-                            (addr, n, id, entry.tx.unsigned.fee, entry.encoded_bytes, entry.received_seq)
+                            (
+                                addr,
+                                n,
+                                id,
+                                entry.tx.unsigned.fee,
+                                entry.encoded_bytes,
+                                entry.received_seq,
+                            )
                         })
                 })
                 .min_by(|a, b| a.3.cmp(&b.3).then_with(|| b.5.cmp(&a.5)));

@@ -45,6 +45,7 @@ export const BackupSecurityPanel: React.FC<BackupSecurityPanelProps> = ({
   account,
   onStatusChange,
 }) => {
+  const [vaultPassword, setVaultPassword] = useState("");
   const [backupPassword, setBackupPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPw, setShowPw] = useState(false);
@@ -81,6 +82,10 @@ export const BackupSecurityPanel: React.FC<BackupSecurityPanelProps> = ({
     setError(null);
     setBackup(null);
 
+    if (!vaultPassword) {
+      setError("Enter your current vault password to authorize the export.");
+      return;
+    }
     if (backupPassword.length < 8) {
       setError("Backup encryption password must be at least 8 characters long.");
       return;
@@ -92,13 +97,18 @@ export const BackupSecurityPanel: React.FC<BackupSecurityPanelProps> = ({
 
     setBusy(true);
     try {
-      const res = await walletApi.exportEncryptedBackup(account.index, backupPassword);
+      const res = await walletApi.exportEncryptedBackup(
+        account.index,
+        vaultPassword,
+        backupPassword
+      );
       setBackup(res);
       setBackupPassword("");
       setConfirmPassword("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setVaultPassword("");
       setBusy(false);
     }
   };
@@ -205,6 +215,19 @@ export const BackupSecurityPanel: React.FC<BackupSecurityPanelProps> = ({
         </div>
 
         <form onSubmit={handleExport} className="stack-md">
+          <div className="form-group">
+            <label htmlFor="vault-pw-export">Current Vault Password</label>
+            <input
+              id="vault-pw-export"
+              type="password"
+              className="input"
+              autoComplete="current-password"
+              placeholder="Required again to export a private key"
+              value={vaultPassword}
+              onChange={(e) => setVaultPassword(e.target.value)}
+            />
+          </div>
+
           <div className="two-col-grid">
             <div className="form-group">
               <label htmlFor="backup-pw">Backup Encryption Password (min 8 chars)</label>

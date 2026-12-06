@@ -32,4 +32,10 @@ pub enum NetworkError {
 
     #[error("P2P service command channel closed")]
     ChannelClosed,
+
+    #[error("P2P {0} queue is full; message dropped")]
+    QueueFull(&'static str),
+
+    #[error("P2P node identity error: {0}")]
+    Identity(String),
 }

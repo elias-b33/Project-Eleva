@@ -52,8 +52,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 eleva \
     && useradd --system --uid 10001 --gid eleva --home-dir /data --shell /usr/sbin/nologin eleva \
-    && mkdir -p /data \
-    && chown -R eleva:eleva /data
+    && mkdir -p /data /keys \
+    && chown -R eleva:eleva /data /keys \
+    && chmod 0700 /keys
 
 COPY --from=builder --chmod=0755 /build/target/release/elevad /usr/local/bin/elevad
 COPY --from=builder --chmod=0755 /build/target/release/eleva-cli /usr/local/bin/eleva-cli

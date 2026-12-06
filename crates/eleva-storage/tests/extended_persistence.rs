@@ -219,17 +219,17 @@ fn build_and_commit_extended_chain(store: &RedbLedgerStore) -> ExtendedChainFixt
     )
     .expect("produce block 1");
     let block1_hash = block1.hash().expect("block1 hash");
-    store.commit_block(&block1, &state1).expect("commit block 1");
 
-    // Deterministic canonical QC payload for height 1.
+    // Deterministic canonical QC payload for height 1, committed atomically WITH block 1 (the
+    // single finality-proof store; there is no separate after-the-fact QC write path).
     let mut qc1_bytes = Vec::with_capacity(64);
     qc1_bytes.push(1u8);
     qc1_bytes.extend_from_slice(&DEVNET_CHAIN_ID.to_le_bytes());
     qc1_bytes.extend_from_slice(&1u64.to_le_bytes());
     qc1_bytes.extend_from_slice(block1_hash.as_bytes());
     store
-        .put_block_qc(1, &qc1_bytes)
-        .expect("persist block 1 QC");
+        .commit_finalized_block(&block1, &state1, &qc1_bytes)
+        .expect("commit block 1 with its QC");
 
     // -------------------------------------------------------------------------
     // Block 2: Real dual-signed ML-DSA-87 + SLH-DSA-SHA2-256s vault withdrawal,
@@ -299,7 +299,6 @@ fn build_and_commit_extended_chain(store: &RedbLedgerStore) -> ExtendedChainFixt
     )
     .expect("produce block 2");
     let block2_hash = block2.hash().expect("block2 hash");
-    store.commit_block(&block2, &state2).expect("commit block 2");
 
     let mut qc2_bytes = Vec::with_capacity(64);
     qc2_bytes.push(1u8);
@@ -307,8 +306,8 @@ fn build_and_commit_extended_chain(store: &RedbLedgerStore) -> ExtendedChainFixt
     qc2_bytes.extend_from_slice(&2u64.to_le_bytes());
     qc2_bytes.extend_from_slice(block2_hash.as_bytes());
     store
-        .put_block_qc(2, &qc2_bytes)
-        .expect("persist block 2 QC");
+        .commit_finalized_block(&block2, &state2, &qc2_bytes)
+        .expect("commit block 2 with its QC");
 
     ExtendedChainFixture {
         proposer_kp,
@@ -422,16 +421,16 @@ fn extended_world_state_vesting_vaults_staking_and_qcs_persist_across_cold_resta
     assert_eq!(loaded_staking.unbondings.len(), 2);
     assert!(loaded_staking.processed_evidence.contains(&fx.evidence_hash));
 
-    // Verify persisted BLOCK_QCS bytes survive cold restart identically.
+    // Verify persisted finality proofs (QC bytes) survive cold restart identically.
     assert_eq!(
-        reopened.get_block_qc(1).expect("get qc 1"),
+        reopened.get_finality_proof(1).expect("get qc 1"),
         Some(fx.qc1_bytes.clone())
     );
     assert_eq!(
-        reopened.get_block_qc(2).expect("get qc 2"),
+        reopened.get_finality_proof(2).expect("get qc 2"),
         Some(fx.qc2_bytes.clone())
     );
-    assert_eq!(reopened.get_block_qc(3).expect("get missing qc 3"), None);
+    assert_eq!(reopened.get_finality_proof(3).expect("get missing qc 3"), None);
 
     // Also verify blanket `Arc<RedbLedgerStore>` and `&RedbLedgerStore` impls + shrinking
     // `STAKING_UNBONDINGS` table cleanly removes stale rows on disk.
@@ -630,7 +629,7 @@ fn state_snapshot_export_verify_tamper_rejection_and_fast_restore() {
 
     assert_eq!(fast_synced.get_tip_block().expect("tip"), fx.block2);
     assert_eq!(
-        fast_synced.get_block_qc(2).expect("tip QC"),
+        fast_synced.get_finality_proof(2).expect("tip QC"),
         Some(fx.qc2_bytes.clone())
     );
     assert_eq!(

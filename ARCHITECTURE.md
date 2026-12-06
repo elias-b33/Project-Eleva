@@ -9,7 +9,7 @@
 
 Project Eleva is an independent Layer 1 blockchain built around **post-quantum cryptographic security from genesis**, written in memory-safe Rust:
 
-1. **Post-Quantum by Design**: Transaction signatures and validator consensus signatures use **ML-DSA-87** (NIST FIPS 204, Security Category 5). All internal digests use **SHA-384** (NIST FIPS 180-4, 192-bit quantum preimage resistance under Grover's algorithm). Local wallet keystores use **Argon2id** + **AES-256-GCM** (128-bit post-quantum symmetric strength).
+1. **Post-Quantum by Design**: Transaction signatures and validator consensus signatures use **ML-DSA-87** (NIST FIPS 204, Security Category 5). Internal block, transaction and state digests use full 384-bit **SHA-384** (NIST FIPS 180-4, about 192-bit preimage resistance under Grover's algorithm); addresses use SHA-384 truncated to 256 bits (about 128-bit under Grover). Local wallet keystores use **Argon2id** + **AES-256-GCM** (128-bit post-quantum symmetric strength).
 2. **Cryptographic Agility**: Every address, transaction, and block header carries explicit version and algorithm identifiers (`SignatureAlgorithm`). `0x01` is bound to `ML-DSA-87`; `0x02`/`0x03` are reserved for **SLH-DSA** (NIST FIPS 205, stateless hash-based signatures) as a lattice-independent secondary scheme.
 3. **Zero Hidden Privileges & No Arbitrary Minting**: There are no admin keys, freeze authorities, pause switches, or minting opcodes in the state transition function. Total supply is capped at `100,000,000 ELV` (`10^16` atomic units) with strict integer accounting (`u64` / `u128` checked math only — zero floating point) and a conservation invariant verified on every block and node boot.
 4. **Correctness & Verifiability Over Raw Throughput**: ML-DSA-87 public keys (`2,592 B`) and signatures (`4,627 B`) make each signed transaction ~`7.4 KB` (~70x larger than classical Ed25519). Project Eleva explicitly designs block limits, fee floors, mempool caps, and verification pipelines around realistic post-quantum byte sizes rather than sacrificing security for headline TPS numbers.
@@ -22,7 +22,7 @@ Project Eleva is an independent Layer 1 blockchain built around **post-quantum c
 ```text
 eleva-crypto/
 ├── Cargo.toml                 # Workspace root with pinned dependency versions
-├── Cargo.lock                 # Reproducible build lockfile
+├── Cargo.lock                 # Pinned dependency lockfile
 ├── rust-toolchain.toml        # Pinned Rust compiler channel/version
 ├── ARCHITECTURE.md            # This document
 ├── PROTOCOL.md                # Canonical encoding, hashing, signing, STF & consensus spec
@@ -44,7 +44,7 @@ eleva-crypto/
 │   └── explorer/              # [M5] Next.js + TypeScript dark block explorer (live RPC data only)
 ├── benches/                   # [M6] Criterion micro-benchmarks & system telemetry
 ├── fuzz/                      # [M6] Structured fuzz targets for decoders & validators
-└── docker/                    # [M4] Reproducible multi-stage Dockerfile & 4-node testnet compose
+└── docker/                    # [M4] Multi-stage Dockerfile & 4-node testnet compose
 ```
 
 ### Module Dependency Direction
@@ -56,7 +56,7 @@ Strict acyclic dependency layering prevents circular imports and isolates crypto
 - `eleva-storage` depends on `eleva-core` and `redb`. Exposes an abstract `LedgerStore` trait so alternative backends (e.g., `RocksDB` on Linux servers) remain pluggable without changing consensus or node code.
 - `eleva-consensus` depends on `eleva-core` and `eleva-storage`.
 - `eleva-node` composes storage, consensus, mempool (M3), RPC (M3), and P2P networking (M4).
-- `apps/wallet` (M5) links `eleva-crypto` and `eleva-core` directly inside the Tauri Rust process so private keys **never** cross into WebView JavaScript memory.
+- `apps/wallet` (M5) links `eleva-crypto` and `eleva-core` directly inside the Tauri Rust process so private keys and the master seed never cross into WebView JavaScript memory. The 24-word recovery phrase is the exception: it is shown in the WebView once at creation and typed into it on recovery.
 
 ---
 
@@ -78,7 +78,7 @@ Strict acyclic dependency layering prevents circular imports and isolates crypto
   - Formally proven **Safety** under $< \frac{1}{3}$ Byzantine voting power and **Liveness** under partial synchrony after GST.
   - Three-step round protocol (`Propose` -> `Prevote` -> `Precommit`) with locking/unlocking rules and deterministic single-slot finality.
   - Validator Quorum Certificates consist of explicit **ML-DSA-87** signatures (avoiding BLS12-381 aggregation, which relies on pairing-based discrete-log assumptions broken by Shor's algorithm).
-  - Experimental testnet uses $n = 4$ genesis validators ($f = 1$ fault tolerance) deployed reproducibly via Docker Compose.
+  - Experimental testnet uses $n = 4$ genesis validators ($f = 1$ fault tolerance) deployed via Docker Compose.
 - **Long-Term Permissionless Roadmap (Proposed)**: Bonded Proof-of-Stake validator set rotation at epoch boundaries, deterministic equivocation slashing (double-sign evidence already represented in consensus types), and unbonding periods to transition from genesis testnet validators to a permissionless network.
 
 ### 3.4 P2P Transport Layer & Non-Post-Quantum Dependency Disclosure (M4)
@@ -90,6 +90,7 @@ Strict acyclic dependency layering prevents circular imports and isolates crypto
   1. Prefer **QUIC (`libp2p-quic`)** over TLS 1.3 with hybrid post-quantum key exchange (`X25519MLKEM768`) where provided by the `rustls` crypto provider.
   2. **Zero Trust in Transport Authentication**: The blockchain ledger and consensus engine **never** trust a libp2p `PeerId` for authorization. Every transaction, block header, and Tendermint vote carries its own **ML-DSA-87** signature verified independently against on-chain public keys / addresses.
   3. **Migration Path**: Adopt upstream `libp2p-identity` ML-DSA support and hybrid PQ-Noise (`clatter` / upstream libp2p PQ-Noise) once standardized.
+  4. **Hybrid PQ tunnel (experimental, sessions only)**: `elevad testnet` establishes `ML-KEM-1024 + X25519 + ML-DSA-87` sessions with its peers over `/eleva/v1/pq/1.0.0`, but gossip, consensus and block sync are not routed through them, so the harvest-now-decrypt-later exposure above still applies to all protocol traffic.
 
 ---
 

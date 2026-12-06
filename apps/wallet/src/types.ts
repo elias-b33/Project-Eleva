@@ -43,6 +43,8 @@ export interface EncryptedBackupResponse {
 }
 
 export interface TransferConfirmationPreview {
+  /** Backend handle for the exact reviewed transfer; single use, expires after ~2 minutes. */
+  preview_id: string;
   account_index: number;
   sender: string;
   recipient: string;
@@ -179,6 +181,13 @@ export interface UnsignedSigningPackage {
   signing_digest_sha384: string;
   sas_fingerprint: string;
   envelope_checksum_sha384: string;
+}
+
+/** Backend-held review of an unsigned package; signing accepts only `preview_id`. */
+export interface AirGapSigningPreview {
+  preview_id: string;
+  account_index: number;
+  package: UnsignedSigningPackage;
 }
 
 export interface SignedBroadcastPackage {

@@ -229,6 +229,7 @@ impl BftCluster {
             if expected_height > 0 {
                 let qc = engine
                     .qc_for_height(expected_height)
+                    .expect("read stored QC")
                     .expect("QC persisted for finalized height");
                 assert_eq!(qc.height, expected_height);
                 assert_eq!(qc.block_hash, tip_hash);
@@ -450,8 +451,8 @@ fn offline_proposer_fault_tolerance_and_catchup_sync() {
         .expect("block 1 exists");
     let qc = cluster.engines[online[0]]
         .qc_for_height(1)
-        .expect("QC for height 1")
-        .clone();
+        .expect("read stored QC")
+        .expect("QC for height 1");
     assert_eq!(qc.round, 1);
     assert_eq!(qc.precommits.len(), 3);
     assert!(
@@ -642,7 +643,10 @@ fn byzantine_equivocation_detection_and_safety() {
     assert_eq!(committed_hash, hash_a);
 
     for &idx in &honest {
-        let qc = cluster.engines[idx].qc_for_height(1).expect("QC");
+        let qc = cluster.engines[idx]
+            .qc_for_height(1)
+            .expect("read stored QC")
+            .expect("QC");
         assert_eq!(qc.block_hash, hash_a);
         assert_eq!(qc.precommits.len(), 3);
         assert!(
@@ -775,7 +779,10 @@ fn network_partition_2_vs_2_preserves_safety_and_recovers_on_heal() {
     let healed_hash = cluster.verify_all_nodes_invariants(&all_nodes, 1);
     let r2_proposer = cluster.validators.proposer_for(1, 2).address;
     for &idx in &all_nodes {
-        let qc = cluster.engines[idx].qc_for_height(1).expect("QC");
+        let qc = cluster.engines[idx]
+            .qc_for_height(1)
+            .expect("read stored QC")
+            .expect("QC");
         assert_eq!(qc.round, 2);
         assert_eq!(qc.block_hash, healed_hash);
         assert!(qc.precommits.len() >= 3);
@@ -1124,9 +1131,13 @@ fn quorum_certificate_and_wire_codec_security_checks() {
     let timeout_out = cluster.engines[guard_idx]
         .on_timeout()
         .expect("timeout after prior prevote");
-    assert!(
-        timeout_out.is_empty(),
-        "anti-self-equivocation guard must block signing Prevote(nil) after Prevote(block1)"
+    // The guard may only re-broadcast the byte-identical, previously signed Prevote(block1);
+    // it must never sign Prevote(nil). (Before the lock-recovery fix the guard emitted nothing;
+    // re-broadcasting the recorded vote is the fixed behaviour.)
+    assert_only_rebroadcasts(
+        &timeout_out,
+        &res_first.outbound,
+        "anti-self-equivocation guard must block signing Prevote(nil) after Prevote(block1)",
     );
 
     let (block1_alt, _) = produce_block(
@@ -1148,9 +1159,10 @@ fn quorum_certificate_and_wire_codec_security_checks() {
     let res_alt = cluster.engines[guard_idx]
         .on_message(ConsensusMessage::Proposal(Box::new(alt_proposal)))
         .expect("handle alt proposal");
-    assert!(
-        res_alt.outbound.is_empty(),
-        "anti-self-equivocation guard must block signing Prevote(block1_alt) at same (1, 0, Prevote)"
+    assert_only_rebroadcasts(
+        &res_alt.outbound,
+        &res_first.outbound,
+        "anti-self-equivocation guard must block signing Prevote(block1_alt) at same (1, 0, Prevote)",
     );
 
     // 10b. Precommit guard: at (h=1, r=1), timeout through Propose -> Prevote -> Precommit(nil).
@@ -1203,7 +1215,8 @@ fn quorum_certificate_and_wire_codec_security_checks() {
     let prop_res = cluster.engines[pc_guard_idx]
         .on_message(ConsensusMessage::Proposal(Box::new(r1_prop)))
         .expect("deliver r1 proposal");
-    assert!(prop_res.outbound.is_empty(), "prevote guard also holds");
+    let r1_signed: Vec<ConsensusMessage> = pv_nil.iter().chain(pc_nil.iter()).cloned().collect();
+    assert_only_rebroadcasts(&prop_res.outbound, &r1_signed, "prevote guard also holds");
 
     for peer in (0..4).filter(|&i| i != pc_guard_idx) {
         let peer_pv = Vote::sign_new(
@@ -1218,9 +1231,25 @@ fn quorum_certificate_and_wire_codec_security_checks() {
         let res = cluster.engines[pc_guard_idx]
             .on_message(ConsensusMessage::Vote(peer_pv))
             .expect("deliver peer prevote");
+        assert_only_rebroadcasts(
+            &res.outbound,
+            &r1_signed,
+            "anti-self-equivocation guard must block signing Precommit(r1_hash) after Precommit(nil)",
+        );
+    }
+}
+
+/// Asserts that `out` contains nothing but byte-identical copies of messages in `signed_before`
+/// (re-broadcasts of votes the validator already signed), i.e. no newly signed vote.
+fn assert_only_rebroadcasts(
+    out: &[ConsensusMessage],
+    signed_before: &[ConsensusMessage],
+    context: &str,
+) {
+    for msg in out {
         assert!(
-            res.outbound.is_empty(),
-            "anti-self-equivocation guard must block signing Precommit(r1_hash) after Precommit(nil)"
+            matches!(msg, ConsensusMessage::Vote(_)) && signed_before.contains(msg),
+            "{context}: emitted a message that is not a re-broadcast of a recorded vote: {msg:?}"
         );
     }
 }

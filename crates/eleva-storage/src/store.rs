@@ -11,8 +11,9 @@ use std::sync::Arc;
 /// Canonical schema version for persisted [`ChainMetadata`] records.
 const CHAIN_META_VERSION_V1: u8 = 1;
 
-/// Anti-DoS upper bound on canonical serialized BFT QuorumCertificate payloads (2 MiB).
-pub const MAX_QC_BYTES: usize = 2 * 1024 * 1024;
+/// Anti-DoS upper bound on canonical serialized BFT QuorumCertificate payloads. Identical to
+/// [`crate::MAX_FINALITY_PROOF_BYTES`] (1 MiB): snapshots and the finality-proof store share it.
+pub const MAX_QC_BYTES: usize = crate::redb_store::MAX_FINALITY_PROOF_BYTES;
 
 /// Anti-DoS upper bound on delegator entries per validator record.
 pub const MAX_DELEGATORS_PER_VALIDATOR: usize = 1_000_000;
@@ -357,13 +358,28 @@ pub trait LedgerStore {
         min_tx_fee: u64,
     ) -> Result<(), StorageError>;
     fn commit_block(&self, block: &Block, new_state: &WorldState) -> Result<(), StorageError>;
+    /// Commits `block` and `new_state` exactly like [`LedgerStore::commit_block`] and stores the
+    /// opaque `finality_proof` (e.g. a canonical BFT quorum certificate) for the block's height
+    /// in the SAME atomic write transaction, so a committed block can never lack its proof.
+    fn commit_finalized_block(
+        &self,
+        block: &Block,
+        new_state: &WorldState,
+        finality_proof: &[u8],
+    ) -> Result<(), StorageError>;
+    /// Returns the finality proof stored with the block at `height`, if any.
+    fn get_finality_proof(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError>;
     fn verify_integrity(
         &self,
         expected_genesis_hash: Option<Hash384>,
     ) -> Result<ChainMetadata, StorageError>;
-    fn put_block_qc(&self, height: u64, qc_bytes: &[u8]) -> Result<(), StorageError>;
-    fn get_block_qc(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError>;
     fn list_hybrid_vaults(&self) -> Result<Vec<HybridVault>, StorageError>;
+    /// Returns at most `limit` vaults in key order, skipping the first `offset`.
+    fn list_hybrid_vaults_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<HybridVault>, StorageError>;
     fn get_hybrid_vault(&self, vault_id: &Hash384) -> Result<Option<HybridVault>, StorageError>;
     fn get_vesting_schedule(
         &self,
@@ -436,6 +452,19 @@ impl<S: LedgerStore + ?Sized> LedgerStore for &S {
         (**self).commit_block(block, new_state)
     }
 
+    fn commit_finalized_block(
+        &self,
+        block: &Block,
+        new_state: &WorldState,
+        finality_proof: &[u8],
+    ) -> Result<(), StorageError> {
+        (**self).commit_finalized_block(block, new_state, finality_proof)
+    }
+
+    fn get_finality_proof(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        (**self).get_finality_proof(height)
+    }
+
     fn verify_integrity(
         &self,
         expected_genesis_hash: Option<Hash384>,
@@ -443,16 +472,16 @@ impl<S: LedgerStore + ?Sized> LedgerStore for &S {
         (**self).verify_integrity(expected_genesis_hash)
     }
 
-    fn put_block_qc(&self, height: u64, qc_bytes: &[u8]) -> Result<(), StorageError> {
-        (**self).put_block_qc(height, qc_bytes)
-    }
-
-    fn get_block_qc(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
-        (**self).get_block_qc(height)
-    }
-
     fn list_hybrid_vaults(&self) -> Result<Vec<HybridVault>, StorageError> {
         (**self).list_hybrid_vaults()
+    }
+
+    fn list_hybrid_vaults_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<HybridVault>, StorageError> {
+        (**self).list_hybrid_vaults_page(offset, limit)
     }
 
     fn get_hybrid_vault(&self, vault_id: &Hash384) -> Result<Option<HybridVault>, StorageError> {
@@ -538,6 +567,19 @@ impl<S: LedgerStore + ?Sized> LedgerStore for Arc<S> {
         (**self).commit_block(block, new_state)
     }
 
+    fn commit_finalized_block(
+        &self,
+        block: &Block,
+        new_state: &WorldState,
+        finality_proof: &[u8],
+    ) -> Result<(), StorageError> {
+        (**self).commit_finalized_block(block, new_state, finality_proof)
+    }
+
+    fn get_finality_proof(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        (**self).get_finality_proof(height)
+    }
+
     fn verify_integrity(
         &self,
         expected_genesis_hash: Option<Hash384>,
@@ -545,16 +587,16 @@ impl<S: LedgerStore + ?Sized> LedgerStore for Arc<S> {
         (**self).verify_integrity(expected_genesis_hash)
     }
 
-    fn put_block_qc(&self, height: u64, qc_bytes: &[u8]) -> Result<(), StorageError> {
-        (**self).put_block_qc(height, qc_bytes)
-    }
-
-    fn get_block_qc(&self, height: u64) -> Result<Option<Vec<u8>>, StorageError> {
-        (**self).get_block_qc(height)
-    }
-
     fn list_hybrid_vaults(&self) -> Result<Vec<HybridVault>, StorageError> {
         (**self).list_hybrid_vaults()
+    }
+
+    fn list_hybrid_vaults_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<HybridVault>, StorageError> {
+        (**self).list_hybrid_vaults_page(offset, limit)
     }
 
     fn get_hybrid_vault(&self, vault_id: &Hash384) -> Result<Option<HybridVault>, StorageError> {

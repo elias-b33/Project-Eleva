@@ -1,4 +1,5 @@
 use crate::error::CoreError;
+use eleva_crypto::SignatureAlgorithm;
 
 /// Current Project Eleva protocol version.
 pub const PROTOCOL_VERSION_V1: u8 = 1;
@@ -27,8 +28,29 @@ pub const DEFAULT_MIN_TX_FEE: u64 = 10_000;
 /// Maximum memo payload length in bytes.
 pub const MAX_MEMO_BYTES: usize = 128;
 
-/// Maximum serialized transaction size in bytes (ML-DSA-87 tx is ~7.4 KiB; 16 KiB bound prevents DoS).
+/// Maximum serialized size in bytes of an ML-DSA-87-signed transaction (~7.4 KiB actual;
+/// the 16 KiB bound prevents DoS). See [`max_tx_bytes_for`] for the per-algorithm limits.
 pub const MAX_TX_BYTES: usize = 16_384;
+
+/// Maximum serialized size in bytes of an SLH-DSA-256s-signed transaction. The FIPS 205
+/// signature alone is 29,792 bytes, so a full transfer is ~29.3 KiB (+ memo); 32 KiB bound.
+pub const MAX_SLH_DSA_TX_BYTES: usize = 32_768;
+
+/// Largest per-algorithm transaction size limit (upper bound for any decodable transaction).
+pub const MAX_ANY_TX_BYTES: usize = MAX_SLH_DSA_TX_BYTES;
+
+/// Maximum serialized transaction size for a transaction signed with `alg`.
+///
+/// ML-DSA-87 transactions keep the tight [`MAX_TX_BYTES`] bound; SLH-DSA transactions get
+/// [`MAX_SLH_DSA_TX_BYTES`] because their signatures alone exceed [`MAX_TX_BYTES`].
+pub const fn max_tx_bytes_for(alg: SignatureAlgorithm) -> usize {
+    match alg {
+        SignatureAlgorithm::MlDsa87 => MAX_TX_BYTES,
+        SignatureAlgorithm::SlhDsaSha2_256s | SignatureAlgorithm::SlhDsaShake256s => {
+            MAX_SLH_DSA_TX_BYTES
+        }
+    }
+}
 
 /// Maximum serialized block size in bytes (2 MiB).
 pub const MAX_BLOCK_BYTES: usize = 2_097_152;

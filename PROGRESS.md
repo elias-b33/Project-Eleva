@@ -14,28 +14,27 @@
 
 ---
 
-## Verification Matrix (Complete M0–M6 + Defense & Audit-Readiness Hardening)
+## Verification Matrix (merge of the security review fixes with `v0.2.0-testnet`)
 
-Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
-- `cargo clippy --workspace --all-targets -- -D warnings`: **PASSED (0 warnings across 10 crates)**
+Verified on Linux `x86_64` with `rustc 1.97.0` (`cargo +stable ... --ignore-rust-version`; the pinned `1.100.1` toolchain was not available) and Node `v22.23.5`:
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASSED (0 warnings)**
 - `cargo clippy --manifest-path apps/wallet/src-tauri/Cargo.toml --all-targets -- -D warnings`: **PASSED (0 warnings)**
-- `cargo test --workspace`: **113 passed, 0 failed, 0 ignored**
-  - `eleva-crypto` (unit 2 + `security_vectors.rs` 12 + `slh_dsa_agility.rs` 3 + `side_channel_and_kat.rs` 3): **20 passed** (3-way ML-DSA-87 `fips204`/`ml-dsa`/`libcrux-ml-dsa`, 2-way ML-KEM-1024 `fips203`/`ml-kem` + implicit rejection, FIPS 205 SLH-DSA, `subtle` constant-time helpers, Welch's t-test harness & hybrid PQ transport unit tests)
-  - `eleva-core` (`security_invariants.rs` 9 + `property_invariants.rs` 4 + `fuzz_corpus_regression.rs` 4 + `vesting_vaults_staking.rs` 5 + `offline_airgap.rs` 4): **26 passed** (256-case `proptest` suites, 6,400+ fuzz mutations, vesting locks, Hybrid Quantum Vaults, PoS slashing & air-gapped cold-signing / anti-deception / 2-device vault co-signing)
-  - `eleva-storage` (unit 4 + `persistence.rs` 6 + `crash_recovery.rs` 3 + `extended_persistence.rs` 3): **16 passed** (ACID `redb` vesting/vaults/staking/BLOCK_QCS persistence, raw tamper detection & `StateSnapshot` fast-sync export/restore)
-  - `eleva-consensus` (`single_node.rs` 3 + `tendermint_bft.rs` 6 + `bft_wal_and_slashing.rs` 5): **14 passed** (fsynced `bft.wal`, PoS slashing bridge, durable `BLOCK_QCS` across cold restart & dynamic epoch PoS validator rotation)
-  - `eleva-mempool` (`mempool_tests.rs`): **10 passed**
-  - `eleva-network` (unit 4 + `p2p_sync.rs` 3 + `hardening.rs` 4 + `pq_transport.rs` 5): **16 passed** (QUIC/TCP Gossipsub, sync, Kademlia DHT, strike-based peer banning & live 2-node Hybrid `ML-KEM-1024 + X25519 + ML-DSA-87 + AES-256-GCM` PQ tunnel)
-  - `eleva-rpc` (`rpc_api.rs`): **9 passed** (REST + JSON-RPC 2.0 + RFC 6455 WebSocket + vesting/vaults/staking endpoints + faucet rate limits)
-  - `eleva-node` (`node_lifecycle.rs` 1 + `rpc_restart.rs` 1): **2 passed**
-- `cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml`: **12 passed, 0 failed** (Rust vault isolation, idle auto-lock & air-gap watch-only / cold-signing anti-deception tests)
-- **Total Rust Tests**: **125/125 passed, 0 failed, 0 ignored**
-- `cargo run --bin eleva-cli -- airgap-demo`: **PASSED** (Watch-Only export, ML-DSA-87 air-gap sign, hot-host deception & package-swap rejection, 2-device ML-DSA-87 + SLH-DSA Hybrid Vault co-signing)
-- `cargo run --release --bin eleva-bench -- --timing-audit`: **PASSED** (all 4 secret-dependent ops `|t| < 1.70`, well below Dudect `4.5` threshold)
-- `cargo bench -p eleva-bench --bench crypto_and_core -- --test`: **PASSED (7 Criterion benchmark groups)**
-- `apps/explorer`: `npx.cmd tsc --noEmit` (**0 errors**) + `npm.cmd run build` (Next.js 16.5.0 **clean**)
-- `apps/wallet`: `npx.cmd tsc --noEmit` (**0 errors**) + `npm.cmd run build` (Vite 8.4.1 **clean**)
-- `docker compose -f docker/docker-compose.yml config -q` & `deploy/docker-compose.public-testnet.yml`: **PASSED**
+- `cargo test --workspace`: **214 passed, 0 failed, 0 ignored**
+  - `eleva-cli` (unit 4 + `wallet_new_secrets.rs` 3): **7 passed**
+  - `eleva-consensus` (`bft_dos_bounds.rs` 5 + `bft_lock_recovery.rs` 2 + `bft_qc_persistence.rs` 3 + `bft_timestamp_drift.rs` 1 + `bft_wal_and_slashing.rs` 6 + `signing_domain_separation.rs` 1 + `single_node.rs` 3 + `tendermint_bft.rs` 6): **27 passed** (WAL v2 lock/proposal recovery, QCs stored with blocks and verified at boot, bounded buffers, 15 s timestamp bound, message-type tag, slashing library code, epoch rotation library path)
+  - `eleva-core` (`block_codec_bounds.rs` 2 + `fuzz_corpus_regression.rs` 4 + `offline_airgap.rs` 4 + `per_algorithm_tx_size.rs` 2 + `property_invariants.rs` 4 + `security_invariants.rs` 9 + `vesting_vaults_staking.rs` 5): **30 passed**
+  - `eleva-crypto` (unit 2 + `keystore_hardening.rs` 6 + `security_vectors.rs` 12 + `side_channel_and_kat.rs` 3 + `slh_dsa_agility.rs` 3): **26 passed** (ML-DSA-87 vs `ml-dsa` vs `libcrux-ml-dsa`, ML-KEM-1024 vs `ml-kem`, SLH-DSA, keystore hardening, constant-time helpers)
+  - `eleva-mempool` (`cheap_checks_first.rs` 3 + `mempool_tests.rs` 10): **13 passed**
+  - `eleva-network` (unit 10 + `gossip_validation.rs` 1 + `hardening.rs` 4 + `p2p_sync.rs` 3 + `pq_transport.rs` 5 + `sync_response_budget.rs` 1): **24 passed** (gossip validation, Kademlia, strike-based banning, sync byte budget, PQ tunnel sessions)
+  - `eleva-node` (unit 17 + `gossip_ingest.rs` 1 + `insecure_mode_guards.rs` 4 + `node_lifecycle.rs` 1 + `round_driver_liveness.rs` 3 + `rpc_restart.rs` 1 + `slh_dsa_spend.rs` 2): **29 passed**
+  - `eleva-rpc` (unit 12 + `rpc_api.rs` 9 + `rpc_hardening.rs` 15): **36 passed** (incl. paginated vesting/vault/staking endpoints)
+  - `eleva-storage` (unit 4 + `crash_recovery.rs` 3 + `extended_persistence.rs` 3 + `extended_state_survives_restart.rs` 1 + `finality_proofs_and_linkage.rs` 5 + `persistence.rs` 6): **22 passed** (vesting/vault/staking persistence, `FINALITY_PROOFS`, legacy QC migration, snapshot export/restore)
+- `cargo test --manifest-path apps/wallet/src-tauri/Cargo.toml`: **23 passed, 0 failed** (vault v2 metadata authentication incl. the idle timeout, v1/v0.2.0 migration, preview-bound transfer and air-gap signing, password-gated export, idle auto-lock)
+- **Total Rust Tests**: **237/237 passed, 0 failed, 0 ignored**
+- `apps/explorer`: `npm ci` + `npm run build` (Next.js) **clean**
+- `apps/wallet`: `npm ci` + `npm run build` (`tsc` + Vite) **clean**
+- `docker compose -f deploy/docker-compose.public-testnet.yml config -q`: **PASSED**
+- **Not re-run for this merge**: `eleva-cli airgap-demo`, `eleva-bench` (benchmarks and `--timing-audit`), Criterion benches, the `--features` matrix beyond the defaults, and `cargo-fuzz`. The benchmark and timing figures below are from earlier recorded runs on the hardware stated.
 
 ---
 
@@ -101,15 +100,34 @@ Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
 
 ## Changelog
 
+### 2026-12-05 — Merge of the internal security review fixes with `v0.2.0-testnet`
+- **One QC store**: the review's `FINALITY_PROOFS` (QC written atomically with its block via `commit_finalized_block`, verified at boot, served to sync from storage) replaces `BLOCK_QCS`; legacy `block_qcs` rows are migrated, and `StateSnapshot` export/restore carries the tip QC through the same store. Storage schema v3 also persists vesting, vault and staking state, which is covered by the reload integrity checks.
+- **Peers**: Kademlia discovery and strike-based banning are kept alongside validated gossip, gossipsub peer scoring, persistent node identity, reserved peers and the per-IP limit. Strikes are recorded only for gossip the validator rejects as provably invalid (`Reject`), not for stale or not-yet-applicable messages, so honest peers are not banned for lagging.
+- **RPC**: the vesting, vault and staking read endpoints run under the per-client limits, worker cap, timeout and CORS rules; the vault list and the staking validator list are paginated (max 100).
+- **Wallet**: one vault format (v2) that also authenticates the idle auto-lock timeout; v1/v0.2.0 and earlier v2 files open. The Rust idle auto-lock replaces the UI 10-minute timer. Air-gap signing goes through a single-use backend preview like transfers; backup export needs the vault password.
+- **CLI**: `airgap-sign` and `airgap-watch-export` read passwords via `--password-file`, `--password-env` or a hidden prompt.
+- **Release**: unified release workflow with a read-only default token, `contents: write` only for `publish-release`, and SHA-pinned actions.
+- **Experimental, not extended**: `--epoch-length` rotation and the hybrid PQ tunnel compile and pass their tests. Epoch rotation reads staking state no transaction can populate; the tunnel establishes sessions, but gossip, consensus and sync use the ordinary `libp2p` channels.
+- **Tests**: workspace **214/214**, Tauri wallet **23/23**.
+
+### 2026-12-05 — Internal Security Review Fixes (RPC, keystores/CLI, desktop wallet, CI, consensus, storage, network, docs)
+- **RPC (`eleva-rpc`)**: per-client request/tx/faucet budgets charged after cheap validation, trusted-proxy-aware client identity (`ELEVA_RPC_TRUSTED_PROXIES`), faucet per-client cooldown and global daily cap, bounded maps, cached status, paginated account/recent-tx reads, request timeout and worker cap, WebSocket caps, origin-restricted CORS writes (`ELEVA_RPC_CORS_ORIGINS`), dev seal endpoints off outside single-node devnet (`ELEVA_RPC_DEV_ENDPOINTS`).
+- **Keystores & CLI (`eleva-crypto`, `eleva-cli`)**: atomic `0600` keystore writes, Argon2id parameter ceiling, `Address::from_bech32m_for` network-checked parsing, cached ML-DSA signing key, password file/env/prompt options, opt-in `--show-mnemonic`, `--force` to overwrite.
+- **Desktop wallet**: vault format v2 (authenticated metadata, v1 migration), atomic `0600` vault writes, https-only remote RPC, preview-bound single-use signing with a fee ceiling, vault password required for export, idle auto-lock, clipboard copy of the recovery phrase removed.
+- **CI**: read-only default token, SHA-pinned actions, `persist-credentials: false`, bounded `cargo-fuzz` smoke job; explorer CSP.
+- **Consensus, storage & network**: WAL v2 (Tendermint lock/valid state and own proposals persisted, exclusive lock, chain/validator binding, torn-tail truncation); QCs persisted with their blocks and the stored tip verified at boot; block sync loops to the peer tip with bounded responses; random encrypted testnet keys from `elevad testnet-init`; 15 s future-timestamp bound; per-algorithm transaction size (16 KiB ML-DSA-87, 32 KiB SLH-DSA, so SLH-DSA accounts can spend); bounded per-height message buffers; separate consensus and transaction gossip queues so transaction load cannot stall consensus; per-step round timeouts armed on step entry; block decoding bounded by the block's own bytes; proposals and votes signed over an explicit message-type tag.
+- **Tests** (fix line before the merge): workspace **186/186** passing (was 86), Tauri wallet **17/17** (was 8).
+- **Corrections to the entries below**: vesting, hybrid vaults, staking and slashing (Paths 1–4 and the v0.2.0 sprint) are library code with tests; the node persists their state and serves it over RPC, but `Transfer` is the only transaction type, so none of it can be created or changed on a running chain and equivocation is not slashed on chain. The `bft.wal` records carry an unkeyed SHA-384 checksum (integrity against torn writes), not authentication. The "3-strike banning for invalid transactions/consensus messages" below originally fired on any consensus or mempool error; it now fires only on provably invalid gossip. The PQ tunnel "auto-negotiation" establishes sessions only; no protocol traffic uses it. `StateSnapshot`'s digest is unkeyed, so "self-verifying" means internally consistent, not authenticated.
+
 ### 2026-12-05 — Hybrid PQ P2P Tunnel, Air-Gapped Cold Signing, Side-Channel & Audit Package + `v0.1.0-testnet` Release (125/125 Rust Tests Passing)
 - **Published `v0.1.0-testnet` GitHub Prerelease**: All 7/7 release jobs passed, publishing 14 verified assets (Linux/Windows/macOS `elevad` + `eleva-cli` archives, Tauri v2 Desktop Wallet `.exe`/`.msi`/`.dmg`/`.deb` installers, and `.sha384` checksums).
-- **Hybrid Post-Quantum P2P Tunnel (`eleva-crypto::pq_transport` + `eleva-network` + `elevad`)**: Implemented mutually authenticated `NIST FIPS 203 ML-KEM-1024 + X25519 + ML-DSA-87 + HKDF-SHA384 + AES-256-GCM` encrypted session framing over `/eleva/v1/pq/1.0.0` with strict monotonic anti-replay sequencing, `Zeroizing` key wipe, redacted `Debug`, automatic strike-based banning of forged handshakes/frames, and auto-negotiation on `elevad testnet` peer connect (**16/16** network tests).
+- **Hybrid Post-Quantum P2P Tunnel (`eleva-crypto::pq_transport` + `eleva-network` + `elevad`)**: Implemented mutually authenticated `NIST FIPS 203 ML-KEM-1024 + X25519 + ML-DSA-87 + HKDF-SHA384 + AES-256-GCM` encrypted session framing over `/eleva/v1/pq/1.0.0` with strict monotonic anti-replay sequencing, `Zeroizing` key wipe, redacted `Debug`, automatic strike-based banning of forged handshakes/frames, and session establishment on `elevad testnet` peer connect (sessions carry no gossip, consensus or sync traffic) (**16/16** network tests).
 - **Air-Gapped Cold-Signing & Watch-Only Wallet (`eleva-crypto::signer`, `eleva-core::offline`, `eleva-cli`, `apps/wallet`)**: Implemented `ExternalSigner` trait, `WatchOnlyAccount`, `UnsignedSigningPackage` with anti-deception ECBE cross-check + visual `XXXX-XXXX` SAS fingerprints, `SignedBroadcastPackage`, 2-device `ML-DSA-87 + SLH-DSA` Hybrid Quantum Vault offline co-signing, `eleva-cli airgap-*` commands + live `airgap-demo`, and the Tauri v2 Desktop Wallet **Air-Gap Signer** tab (**26/26** core tests, **12/12** wallet tests).
 - **Side-Channel Hardening, 3-Way/2-Way Differential Verification & Audit Package**: Added `subtle 2.6.1` constant-time primitives, 3-way ML-DSA-87 cross-verification (`fips204 0.5.0` vs RustCrypto `ml-dsa 0.1.2` vs Cryspen Hax/F*-extracted `libcrux-ml-dsa 0.0.12`), 2-way ML-KEM-1024 cross-verification (`fips203 0.5.0` vs RustCrypto `ml-kem 0.3.4` including FIPS 203 implicit rejection), Dudect Welch's t-test harness (`eleva-bench --timing-audit`), and external auditor dossier `docs/AUDIT_PACKAGE.md` (**20/20** crypto tests).
 
 ### 2026-12-05 — Protocol Hardening Sprint & Public Launch Prep (107/107 Rust Tests Passing)
 - **Public Repository**: Opened `github.com/elias-b33/Project-Eleva` publicly with repository description & 10 discoverability topics; verified 5/5 GitHub Actions CI green (including `cargo-audit` RustSec scan across root + Tauri `Cargo.lock` with 0 vulnerabilities).
-- **Extended ACID Storage & Fast-Sync Snapshots (`eleva-storage`)**: Added 6 persistent `redb` tables (`VESTING_SCHEDULES`, `HYBRID_VAULTS`, `STAKING_VALIDATORS`, `STAKING_UNBONDINGS`, `STAKING_EVIDENCE`, `BLOCK_QCS`) audited on cold restart, plus cryptographically self-verifying `StateSnapshot` export/restore and `elevad snapshot-export` / `elevad snapshot-restore` CLI commands (**16/16** storage tests).
+- **Extended ACID Storage & Fast-Sync Snapshots (`eleva-storage`)**: Added 6 persistent `redb` tables (`VESTING_SCHEDULES`, `HYBRID_VAULTS`, `STAKING_VALIDATORS`, `STAKING_UNBONDINGS`, `STAKING_EVIDENCE`, `BLOCK_QCS`) audited on cold restart, plus `StateSnapshot` export/restore (internally consistent; digest unkeyed) and `elevad snapshot-export` / `elevad snapshot-restore` CLI commands (**16/16** storage tests).
 - **Durable BFT QCs & Dynamic Epoch PoS Rotation (`eleva-consensus` + `eleva-node`)**: Persisted finalized ML-DSA-87 Quorum Certificates in `BLOCK_QCS` (`load_qc_for_height` survives cold restarts for peer sync) and wired automatic epoch-boundary PoS validator rotation (`--epoch-length` on `elevad testnet`; **14/14** consensus tests).
 - **Vesting, Hybrid Vault & PoS Staking RPC APIs (`eleva-rpc`)**: Exposed REST (`GET /api/v1/vesting/{address}`, `/api/v1/vaults`, `/api/v1/vaults/{id}`, `/api/v1/staking`) and JSON-RPC 2.0 (`eleva_getVesting`, `eleva_getVaults`, `eleva_getVault`, `eleva_getStaking`) endpoints (**9/9** RPC tests).
 - **P2P Kademlia DHT & Strike-Based Peer Banning (`eleva-network` + `eleva-node`)**: Added pure-Rust `libp2p-kad` DHT discovery (`/eleva/v1/kad/1.0.0`), `allow_block_list` banning, and automatic 3-strike disconnection/banning for peers sending malformed gossip or invalid ML-DSA-87 transactions/consensus messages (**10/10** network tests).
@@ -117,8 +135,8 @@ Verified on `rustc 1.100.1 (x86_64-pc-windows-msvc)` & Node `v24.16.0`:
 
 ### 2026-12-05 — Paths 1–4 Major Upgrades Completed & Pushed (94/94 Rust Tests Passing)
 - **Path 1 (CI & Tier-1 Showcase)**: Added `.github/workflows/ci.yml` (Rust workspace, SLH-DSA, Tauri wallet, Next.js explorer, Docker Compose validation, `cargo-audit`), `.github/workflows/release.yml` (Linux/Windows/macOS binaries + SHA-384 checksums + Tauri bundles), `LICENSE-MIT`, `CONTRIBUTING.md`, live browser-verified dark Explorer screenshot (`docs/assets/explorer-dashboard.png`), and showcase `README.md`.
-- **Path 2 (Anti-Rugpull Vesting & Hybrid Quantum Vaults)**: Enabled NIST FIPS 205 `SLH-DSA` by default with dev-profile crypto optimization (`2.62s` full SLH-DSA test runtime); implemented consensus-enforced `VestingSchedule` locks, native `HybridVault` (`ML-DSA-87 + SLH-DSA-SHA2-256s` dual-signature + timelock, measured `0.90 ms` dual-verify + exec, `37,240 B` wire payload), and `eleva-cli demo-vault`.
-- **Path 3 (PoS Staking, Slashing & Crash-Safe BFT WAL)**: Implemented on-chain PoS validator staking, delegation, unbonding, automatic 20% equivocation slashing & permanent jailing (`verify_and_slash_equivocation`, `validator_set_from_pos_state`), and fsynced SHA-384-authenticated `ConsensusWal` (`bft.wal`) wired into `elevad testnet` (**12/12** consensus tests, **86** workspace tests + **8** Tauri tests = **94/94** passing, 0 clippy warnings).
+- **Path 2 (Anti-Rugpull Vesting & Hybrid Quantum Vaults)**: Enabled NIST FIPS 205 `SLH-DSA` by default with dev-profile crypto optimization (`2.62s` full SLH-DSA test runtime); implemented `VestingSchedule` lock logic and `HybridVault` library code (not wired into block execution; see correction above) (`ML-DSA-87 + SLH-DSA-SHA2-256s` dual-signature + timelock, measured `0.90 ms` dual-verify + exec, `37,240 B` wire payload), and `eleva-cli demo-vault`.
+- **Path 3 (PoS Staking, Slashing & Crash-Safe BFT WAL)**: Implemented PoS validator staking, delegation, unbonding, 20% equivocation slashing & permanent jailing as library code (`verify_and_slash_equivocation` is not called by the node; `validator_set_from_pos_state` is used only by the experimental `--epoch-length` rotation added later), and an fsynced `ConsensusWal` (`bft.wal`, unkeyed SHA-384 record checksums) wired into `elevad testnet` (**12/12** consensus tests, **86** workspace tests + **8** Tauri tests = **94/94** passing, 0 clippy warnings).
 - **Path 4 (Public Testnet Deployment Pack)**: Added `apps/explorer/vercel.json`, `deploy/Caddyfile` (automatic HTTPS/WSS + 64 KiB cap), `deploy/docker-compose.public-testnet.yml` (schema-validated), `deploy/.env.example`, and `deploy/PUBLIC_TESTNET_GUIDE.md`.
 
 ### 2026-12-05 — Milestone M6 Completed & Pushed

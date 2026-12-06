@@ -87,6 +87,8 @@ export const AirGapPanel: React.FC<AirGapPanelProps> = ({
   // 3. Offline Cold Signer state
   const [coldInputJson, setColdInputJson] = useState("");
   const [inspectedPkg, setInspectedPkg] = useState<UnsignedSigningPackage | null>(null);
+  // Backend-held signing preview for exactly the package shown below (single use, expires).
+  const [signPreviewId, setSignPreviewId] = useState<string | null>(null);
   const [coldInspectBusy, setColdInspectBusy] = useState(false);
   const [coldSignBusy, setColdSignBusy] = useState(false);
   const [coldError, setColdError] = useState<string | null>(null);
@@ -107,6 +109,9 @@ export const AirGapPanel: React.FC<AirGapPanelProps> = ({
     setPrepFrom(account.address_bech32m);
     setWatchAccount(null);
     setWatchError(null);
+    // A signing preview is bound to the account it was made for.
+    setSignPreviewId(null);
+    setInspectedPkg(null);
   }, [account.address_bech32m, account.index]);
 
   useEffect(() => {
@@ -199,7 +204,8 @@ export const AirGapPanel: React.FC<AirGapPanelProps> = ({
   const handleSendToColdSigner = () => {
     if (!preparedJson) return;
     setColdInputJson(preparedJson);
-    setInspectedPkg(preparedPkg);
+    setInspectedPkg(null);
+    setSignPreviewId(null);
     setSignedPkg(null);
     setColdError(null);
     setVerifyUnsignedJson(preparedJson);
@@ -210,6 +216,7 @@ export const AirGapPanel: React.FC<AirGapPanelProps> = ({
   const handleInspectUnsigned = async () => {
     setColdError(null);
     setInspectedPkg(null);
+    setSignPreviewId(null);
     setSignedPkg(null);
 
     if (!coldInputJson.trim()) {
@@ -219,8 +226,10 @@ export const AirGapPanel: React.FC<AirGapPanelProps> = ({
 
     setColdInspectBusy(true);
     try {
-      const verified = await walletApi.inspectUnsignedAirgapPackage(coldInputJson);
-      setInspectedPkg(verified);
+      // Verified in Rust and held there as the only thing "Sign Offline" can sign.
+      const preview = await walletApi.previewAirgapSignature(coldInputJson, account.index);
+      setInspectedPkg(preview.package);
+      setSignPreviewId(preview.preview_id);
     } catch (err) {
       setColdError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -232,19 +241,16 @@ export const AirGapPanel: React.FC<AirGapPanelProps> = ({
     setColdError(null);
     setSignedPkg(null);
 
-    if (!coldInputJson.trim()) {
-      setColdError("Paste and verify an unsigned air-gap package JSON first.");
+    if (!signPreviewId || !inspectedPkg) {
+      setColdError("Inspect & verify the package first, then review it before signing.");
       return;
     }
 
     setColdSignBusy(true);
     try {
-      const verified = await walletApi.inspectUnsignedAirgapPackage(coldInputJson);
-      setInspectedPkg(verified);
-      const signed = await walletApi.signAirgapPackageOffline(
-        coldInputJson,
-        account.index
-      );
+      const previewId = signPreviewId;
+      setSignPreviewId(null);
+      const signed = await walletApi.signAirgapPackageOffline(previewId);
       setSignedPkg(signed);
     } catch (err) {
       setColdError(err instanceof Error ? err.message : String(err));
@@ -721,6 +727,7 @@ export const AirGapPanel: React.FC<AirGapPanelProps> = ({
               onChange={(e) => {
                 setColdInputJson(e.target.value);
                 setInspectedPkg(null);
+                setSignPreviewId(null);
                 setSignedPkg(null);
                 setColdError(null);
               }}
@@ -749,7 +756,7 @@ export const AirGapPanel: React.FC<AirGapPanelProps> = ({
             <button
               type="button"
               className="btn btn-emerald"
-              disabled={coldSignBusy || coldInspectBusy}
+              disabled={coldSignBusy || coldInspectBusy || !signPreviewId}
               onClick={() => void handleSignOffline()}
             >
               {coldSignBusy ? <RefreshCw size={15} className="spin" /> : <KeyRound size={15} />}

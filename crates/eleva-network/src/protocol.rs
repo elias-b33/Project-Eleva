@@ -56,6 +56,52 @@ pub const MAX_SYNC_QC_BYTES: usize = 1024 * 1024;
 /// Hard cap on UTF-8 error message length inside [`SyncResponse::Error`].
 pub const MAX_SYNC_ERROR_BYTES: usize = 512;
 
+/// Byte budget a responder fills with blocks in one [`SyncResponse::Blocks`] (frame cap minus
+/// slack for the response header). `MAX_SYNC_BLOCKS_PER_REQUEST` maximal blocks (16 x 2 MiB) do
+/// NOT fit into one frame, so responders stop adding blocks once the budget would be exceeded;
+/// one maximal block plus a maximal QC always fits.
+pub const SYNC_RESPONSE_BYTE_BUDGET: usize = MAX_SYNC_RESPONSE_BYTES - 64 * 1024;
+
+const _: () = assert!(MAX_BLOCK_BYTES + MAX_SYNC_QC_BYTES + 16 <= SYNC_RESPONSE_BYTE_BUDGET);
+
+/// Builds a [`SyncResponse::Blocks`] for `GetBlocks { from_height, max_blocks }` from blocks
+/// supplied by `load` (which returns `None` past the local tip), stopping at the first missing
+/// height, at [`MAX_SYNC_BLOCKS_PER_REQUEST`], or before the encoded response would exceed
+/// [`SYNC_RESPONSE_BYTE_BUDGET`]. At least one available block is always returned, so a
+/// requester asking for a single block always makes progress.
+pub fn build_blocks_response<F>(from_height: u64, max_blocks: u32, mut load: F) -> SyncResponse
+where
+    F: FnMut(u64) -> Option<FinalizedBlock>,
+{
+    let count = (max_blocks as usize).min(MAX_SYNC_BLOCKS_PER_REQUEST);
+    // version + tag + u32 count
+    let mut used = 1 + 1 + 4;
+    let mut blocks = Vec::new();
+    for offset in 0..count {
+        let Some(height) = from_height.checked_add(offset as u64) else {
+            break;
+        };
+        let Some(fb) = load(height) else {
+            break;
+        };
+        let (Ok(block_bytes), Ok(qc_bytes)) =
+            (fb.block.encode_canonical(), fb.qc.encode_canonical())
+        else {
+            break;
+        };
+        if qc_bytes.len() > MAX_SYNC_QC_BYTES {
+            break;
+        }
+        let entry = 4 + block_bytes.len() + 4 + qc_bytes.len();
+        if !blocks.is_empty() && used + entry > SYNC_RESPONSE_BYTE_BUDGET {
+            break;
+        }
+        used += entry;
+        blocks.push(fb);
+    }
+    SyncResponse::Blocks(blocks)
+}
+
 /// Canonical sync request sent over [`SYNC_PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncRequest {

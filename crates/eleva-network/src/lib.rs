@@ -33,22 +33,29 @@
 
 pub mod behaviour;
 pub mod error;
+pub mod identity;
 pub mod pq_session;
 pub mod protocol;
 pub mod service;
 
-pub use behaviour::ElevaBehaviour;
+pub use behaviour::{ElevaBehaviour, INVALID_MESSAGE_PENALTY_WEIGHT, eleva_peer_score_params};
 pub use error::NetworkError;
-pub use libp2p::{Multiaddr, PeerId, request_response::ResponseChannel};
+pub use identity::{P2P_IDENTITY_FILENAME, load_or_create_identity};
+pub use libp2p::gossipsub::{MessageAcceptance, MessageId};
+pub use libp2p::identity::Keypair as P2pKeypair;
+pub use libp2p::{Multiaddr, PeerId, multiaddr, request_response::ResponseChannel};
 pub use pq_session::PqSessionManager;
 pub use protocol::{
     ElevaPqCodec, ElevaSyncCodec, MAX_GOSSIP_MESSAGE_BYTES, MAX_PQ_HANDSHAKE_FRAME_BYTES,
     MAX_PQ_TRANSPORT_REQUEST_BYTES, MAX_PQ_TRANSPORT_RESPONSE_BYTES, MAX_SYNC_BLOCKS_PER_REQUEST,
     MAX_SYNC_ERROR_BYTES, MAX_SYNC_QC_BYTES, MAX_SYNC_REQUEST_BYTES, MAX_SYNC_RESPONSE_BYTES,
-    PQ_TRANSPORT_PROTOCOL, PqTransportRequest, PqTransportResponse, SYNC_PROTOCOL, SyncRequest,
-    SyncResponse, TOPIC_CONSENSUS, TOPIC_TXS,
+    PQ_TRANSPORT_PROTOCOL, PqTransportRequest, PqTransportResponse, SYNC_PROTOCOL,
+    SYNC_RESPONSE_BYTE_BUDGET, SyncRequest, SyncResponse, TOPIC_CONSENSUS, TOPIC_TXS,
+    build_blocks_response,
 };
 pub use service::{
-    DEFAULT_MAX_PEER_STRIKES, DEFAULT_MAX_PEERS, P2pCommand, P2pConfig, P2pEvent, P2pHandle,
-    PqEvent, spawn_p2p, spawn_p2p_with_peers_counter,
+    BOOTNODE_REDIAL_INTERVAL, DEFAULT_MAX_INBOUND_PER_IP, DEFAULT_MAX_PEER_STRIKES,
+    DEFAULT_MAX_PEERS, P2pCommand, P2pConfig, P2pEvent, P2pEventStreams, P2pHandle, PqEvent,
+    PRIORITY_EVENT_CHANNEL_CAPACITY, TX_COMMAND_CHANNEL_CAPACITY, TX_EVENT_CHANNEL_CAPACITY,
+    spawn_p2p, spawn_p2p_prioritized, spawn_p2p_with_peers_counter,
 };

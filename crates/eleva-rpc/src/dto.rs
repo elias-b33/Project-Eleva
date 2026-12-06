@@ -304,5 +304,9 @@ pub struct StakingOverviewDto {
     pub total_burned_elv: String,
     pub unbonding_entries: usize,
     pub processed_equivocations: usize,
+    /// Total number of validator records; `validators` is a capped page of them.
+    #[serde(default)]
+    pub validator_count: usize,
+    /// Page of validator records in address order (`limit`/`offset` query, capped).
     pub validators: Vec<ValidatorStakeDto>,
 }

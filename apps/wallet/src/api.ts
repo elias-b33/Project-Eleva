@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountStateResponse,
+  AirGapSigningPreview,
   CreateWalletResponse,
   EncryptedBackupResponse,
   PublicAccountInfo,
@@ -112,12 +113,15 @@ export const walletApi = {
     });
   },
 
+  /** Requires the current vault password again, not just an unlocked session. */
   exportEncryptedBackup(
     accountIndex: number,
+    vaultPassword: string,
     backupPassword: string
   ): Promise<EncryptedBackupResponse> {
     return invokeBackend<EncryptedBackupResponse>("export_encrypted_backup", {
       accountIndex,
+      vaultPassword,
       backupPassword,
     });
   },
@@ -138,21 +142,13 @@ export const walletApi = {
     });
   },
 
-  signAndSendTransfer(params: {
-    accountIndex: number;
-    recipientBech32m: string;
-    amountElv: string;
-    feeElv: string;
-    nonce: number;
-    memo: string;
-  }): Promise<SubmitTransferResult> {
+  /**
+   * Signs exactly the transfer the backend captured for `previewId` (single use, short expiry).
+   * The WebView cannot change recipient, amount, fee, nonce or memo after the review step.
+   */
+  signAndSendTransfer(previewId: string): Promise<SubmitTransferResult> {
     return invokeBackend<SubmitTransferResult>("sign_and_send_transfer", {
-      accountIndex: params.accountIndex,
-      recipientBech32m: params.recipientBech32m,
-      amountElv: params.amountElv,
-      feeElv: params.feeElv,
-      nonce: params.nonce,
-      memo: params.memo,
+      previewId,
     });
   },
 
@@ -201,13 +197,21 @@ export const walletApi = {
     );
   },
 
-  signAirgapPackageOffline(
+  /** Verifies the package in Rust and stores it as a single-use signing preview. */
+  previewAirgapSignature(
     packageJson: string,
     accountIndex: number
-  ): Promise<SignedBroadcastPackage> {
-    return invokeBackend<SignedBroadcastPackage>("sign_airgap_package_offline", {
+  ): Promise<AirGapSigningPreview> {
+    return invokeBackend<AirGapSigningPreview>("preview_airgap_signature", {
       packageJson,
       accountIndex,
+    });
+  },
+
+  /** Signs exactly the package captured by `previewId` (never JSON re-sent from the UI). */
+  signAirgapPackageOffline(previewId: string): Promise<SignedBroadcastPackage> {
+    return invokeBackend<SignedBroadcastPackage>("sign_airgap_package_offline", {
+      previewId,
     });
   },
 

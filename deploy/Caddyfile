@@ -30,8 +30,14 @@
 	}
 
 	# Hardened edge security headers.
-	# NOTE: Do NOT add Access-Control-Allow-Origin here — eleva-rpc already emits
-	# CORS headers via tower-http CorsLayer::permissive(); duplicating them breaks browsers.
+	# NOTE: Do NOT add Access-Control-Allow-Origin here — eleva-rpc emits its own CORS
+	# headers (reads open to every origin; browser writes only from loopback origins and
+	# those listed in ELEVA_RPC_CORS_ORIGINS, set in deploy/.env). Duplicating the headers
+	# breaks browsers, and a wildcard here would not bypass the node's write-origin check.
+	#
+	# Caddy replaces any client-supplied X-Forwarded-For with the real client IP, and the
+	# nodes trust that header only from Caddy's fixed address (ELEVA_RPC_TRUSTED_PROXIES in
+	# docker-compose.public-testnet.yml), so per-client RPC budgets see real client IPs.
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"

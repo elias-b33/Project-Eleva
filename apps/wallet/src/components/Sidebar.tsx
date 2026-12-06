@@ -268,6 +268,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             value={rpcDraft}
             onChange={(e) => setRpcDraft(e.target.value)}
             placeholder="http://127.0.0.1:8545"
+            title="Remote nodes must use https://; plain http:// is accepted only for localhost"
             aria-label="RPC Endpoint URL"
           />
           <button

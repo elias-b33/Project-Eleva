@@ -18,7 +18,9 @@ pub const JSONRPC_INTERNAL_ERROR: i32 = -32603;
 pub const JSONRPC_SERVER_ERROR: i32 = -32000;
 pub const JSONRPC_FAUCET_DISABLED: i32 = -32001;
 pub const JSONRPC_RATE_LIMITED: i32 = -32002;
+pub const JSONRPC_FORBIDDEN: i32 = -32003;
 pub const JSONRPC_NOT_FOUND: i32 = -32004;
+pub const JSONRPC_SERVER_BUSY: i32 = -32005;
 
 /// Structured error payload returned by all REST error responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,11 +53,20 @@ pub enum RpcError {
     #[error("faucet disabled: {0}")]
     FaucetDisabled(String),
 
-    #[error("faucet cooldown active for address; retry after {retry_after_secs}s")]
+    #[error("faucet cooldown active for this address or client; retry after {retry_after_secs}s")]
     FaucetCooldown { retry_after_secs: u64 },
 
-    #[error("write rate limit exceeded; slow down and retry shortly")]
+    #[error("faucet daily cap reached; retry after {retry_after_secs}s")]
+    FaucetExhausted { retry_after_secs: u64 },
+
+    #[error("rate limit exceeded for this client; slow down and retry shortly")]
     RateLimited,
+
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("server busy: {0}")]
+    Busy(String),
 
     #[error("mempool rejected transaction: {0}")]
     Mempool(Box<MempoolError>),
@@ -113,8 +124,11 @@ impl RpcError {
             | Self::Core(_)
             | Self::Crypto(_) => StatusCode::BAD_REQUEST,
             Self::MethodNotFound(_) | Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::FaucetDisabled(_) => StatusCode::FORBIDDEN,
-            Self::FaucetCooldown { .. } | Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::FaucetDisabled(_) | Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::FaucetCooldown { .. } | Self::FaucetExhausted { .. } | Self::RateLimited => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            Self::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Consensus(_) | Self::Storage(_) | Self::Io(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -129,7 +143,11 @@ impl RpcError {
             Self::BadRequest(_) => JSONRPC_INVALID_PARAMS,
             Self::NotFound(_) => JSONRPC_NOT_FOUND,
             Self::FaucetDisabled(_) => JSONRPC_FAUCET_DISABLED,
-            Self::FaucetCooldown { .. } | Self::RateLimited => JSONRPC_RATE_LIMITED,
+            Self::Forbidden(_) => JSONRPC_FORBIDDEN,
+            Self::Busy(_) => JSONRPC_SERVER_BUSY,
+            Self::FaucetCooldown { .. } | Self::FaucetExhausted { .. } | Self::RateLimited => {
+                JSONRPC_RATE_LIMITED
+            }
             Self::Mempool(_) | Self::Core(_) | Self::Crypto(_) => JSONRPC_SERVER_ERROR,
             Self::Consensus(_) | Self::Storage(_) | Self::Io(_) | Self::Internal(_) => {
                 JSONRPC_INTERNAL_ERROR
@@ -143,7 +161,10 @@ impl IntoResponse for RpcError {
         let status = self.http_status();
         let code = self.jsonrpc_code();
         let retry_after = match &self {
-            Self::FaucetCooldown { retry_after_secs } => Some(*retry_after_secs),
+            Self::FaucetCooldown { retry_after_secs }
+            | Self::FaucetExhausted { retry_after_secs } => Some(*retry_after_secs),
+            Self::RateLimited => Some(60),
+            Self::Busy(_) => Some(1),
             _ => None,
         };
         let body = ErrorEnvelope {

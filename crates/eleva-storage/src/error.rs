@@ -57,6 +57,15 @@ pub enum StorageError {
     #[error("corrupted ledger index: {0}")]
     CorruptedIndex(String),
 
+    #[error(
+        "unsupported ledger schema version {found} (this build supports up to {supported}); \
+         the database was written by a newer or incompatible eleva build"
+    )]
+    UnsupportedSchemaVersion { found: u32, supported: u32 },
+
+    #[error("finality proof of {actual} bytes exceeds the {max}-byte limit")]
+    FinalityProofTooLarge { actual: usize, max: usize },
+
     #[error("snapshot digest mismatch: expected {expected}, actual {actual}")]
     SnapshotDigestMismatch { expected: Hash384, actual: Hash384 },
 

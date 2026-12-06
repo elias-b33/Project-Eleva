@@ -31,7 +31,9 @@ pub enum ConsensusError {
     #[error("unknown validator address: {0}")]
     UnknownValidator(Address),
 
-    #[error("unexpected proposer for height {height} round {round}: expected {expected}, got {actual}")]
+    #[error(
+        "unexpected proposer for height {height} round {round}: expected {expected}, got {actual}"
+    )]
     UnexpectedProposer {
         height: u64,
         round: u32,
@@ -53,4 +55,26 @@ pub enum ConsensusError {
 
     #[error("corrupted consensus WAL: {0}")]
     CorruptedWal(String),
+
+    #[error("unsupported consensus WAL format: {0}")]
+    UnsupportedWalFormat(String),
+
+    #[error("consensus WAL does not belong to this chain/validator: {0}")]
+    WalBindingMismatch(String),
+
+    #[error("consensus WAL is locked: {0}")]
+    WalLocked(String),
+
+    #[error("consensus state could not be restored from the WAL: {0}")]
+    WalRecovery(String),
+
+    #[error(
+        "no stored quorum certificate for finalized block at height {height}; the ledger was \
+         probably written by an older eleva version that kept QCs only in memory - stop the node, \
+         move the data directory aside and resync from peers"
+    )]
+    MissingFinalityProof { height: u64 },
+
+    #[error("stored chain tip failed BFT verification: {0}")]
+    InvalidStoredTip(String),
 }
